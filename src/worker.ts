@@ -12,6 +12,11 @@ import { openInOrcaTab } from './orca/open-tab.js';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(HERE, '..');
 
+/** Orca's worker IPC requires strict JSON (no `undefined` properties). */
+function toJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value ?? null)) as T;
+}
+
 let activeHost: OrcaTypwriterHostServer | null = null;
 let currentOrcaWorkspace: { id: string | null; name: string | null; path: string | null } = {
   id: null,
@@ -98,7 +103,7 @@ async function buildStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): 
 }
 
 async function pushStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): Promise<TypwriterStatus> {
-  const status = await buildStatus(orca, host);
+  const status = toJson(await buildStatus(orca, host));
   orca.panels.post('typwriter.state', status);
   return status;
 }
@@ -143,18 +148,18 @@ async function openWorkbench(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer,
       : base;
 
   if (!openUrl) {
-    return { ok: false, url: null, error: 'Typwriter loopback server did not start' };
+    return toJson({ ok: false, reused: false, url: null, pageId: null, error: 'Typwriter loopback server did not start' });
   }
 
-  const tabResult = await openInOrcaTab(openUrl, { worktreePath: currentOrcaWorkspace.path });
+  const tabResult = await openInOrcaTab(openUrl, { forceNavigate: Boolean(rootOverride) });
   await pushStatus(orca, host);
-  return {
-    ok: tabResult.ok,
-    reused: tabResult.reused,
+  return toJson({
+    ok: Boolean(tabResult.ok),
+    reused: Boolean(tabResult.reused),
     url: openUrl,
     pageId: tabResult.pageId ?? null,
-    error: tabResult.error
-  };
+    ...(tabResult.error ? { error: tabResult.error } : {})
+  });
 }
 
 async function runCompile(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer, file?: string) {
@@ -213,11 +218,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // ---- Panel RPC handlers ----
   orca.panels.handle('typwriter.status', async () => {
     await resolveFocusedOrcaWorkspace(orca);
-    return buildStatus(orca, host);
+    return toJson(await buildStatus(orca, host));
   });
 
   orca.panels.handle('typwriter.openWorkbench', async (input) => {
-    return openWorkbench(orca, host, input?.root);
+    return toJson(await openWorkbench(orca, host, input?.root));
   });
 
   orca.panels.handle('typwriter.syncWorkspace', async () => {
@@ -225,21 +230,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (ws.path) {
       await host.setActiveRoot(ws.path);
     }
-    return pushStatus(orca, host);
+    return toJson(await pushStatus(orca, host));
   });
 
   orca.panels.handle('typwriter.pickFolder', async () => {
     const picked = await host.pickFolder();
     const status = await pushStatus(orca, host);
-    return { picked, status };
+    return toJson({ picked: picked ?? null, status });
   });
 
   orca.panels.handle('typwriter.compile', async (input) => {
-    return runCompile(orca, host, input?.file);
+    return toJson(await runCompile(orca, host, input?.file));
   });
 
   orca.panels.handle('typwriter.outline', async (input) => {
-    return host.getOutline(null, input?.file ?? null);
+    return toJson(await host.getOutline(null, input?.file ?? null));
   });
 
   orca.panels.handle('typwriter.installToolchain', async () => {
@@ -251,23 +256,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         tone: res?.ok ? 'success' : 'danger'
       });
       const status = await pushStatus(orca, host);
-      return { ok: Boolean(res?.ok), error: res?.error, status };
+      return toJson({ ok: Boolean(res?.ok), ...(res?.error ? { error: res.error } : {}), status });
     } catch (err) {
       const status = await pushStatus(orca, host);
-      return { ok: false, error: String((err as Error)?.message || err), status };
+      return toJson({ ok: false, error: String((err as Error)?.message || err), status });
     }
   });
 
   orca.panels.handle('typwriter.wordDoctor', async () => {
-    return host.doctorWordExport();
+    return toJson(await host.doctorWordExport());
   });
 
   orca.panels.handle('typwriter.deployWordSkill', async () => {
     try {
       const res = await host.deployWordSkillToOrca();
-      return { ok: true, path: res?.path, message: res?.message || 'Deployed l2word-typst skill to ~/.agents/skills' };
+      return toJson({
+        ok: true,
+        ...(res?.path ? { path: res.path } : {}),
+        message: res?.message || 'Deployed l2word-typst skill to ~/.agents/skills'
+      });
     } catch (err) {
-      return { ok: false, error: String((err as Error)?.message || err) };
+      return toJson({ ok: false, error: String((err as Error)?.message || err) });
     }
   });
 

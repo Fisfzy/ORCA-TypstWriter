@@ -43,12 +43,14 @@ function findTypstExe() {
 
 function runVersion(exe) {
   return new Promise((resolveFn) => {
-    execFile(exe, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true }, (err, stdout, stderr) => {
-      if (err) resolveFn(null);
-      else {
-        const lines = (stdout || stderr || '').trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        const first = lines[0] || 'available';
-        resolveFn(lines.length > 1 && /^[a-z0-9_-]+$/i.test(first) ? `${first} ${lines[1]}` : first);
+    execFile(exe, ['-V'], { encoding: 'utf8', timeout: 10000, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) {
+        execFile(exe, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true }, (err2, out2, serr2) => {
+          if (err2) resolveFn(null);
+          else resolveFn((out2 || serr2 || '').trim().split(/\r?\n/)[0] || 'available');
+        });
+      } else {
+        resolveFn((stdout || stderr || '').trim().split(/\r?\n/)[0] || 'available');
       }
     });
   });
