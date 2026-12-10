@@ -1,6 +1,7 @@
 // Orca native Components sidebar panel for Typwriter.
 // Controls the loopback Typwriter workbench, workspace binding, Typst compilation,
 // outline inspection, and toolchain / Word (MathType) setup.
+// Automatically follows Orca's UI language (`env.locale`).
 import {
   atom,
   Badge,
@@ -9,6 +10,7 @@ import {
   Card,
   Code,
   EmptyState,
+  env,
   Heading,
   KeyValue,
   List,
@@ -24,8 +26,10 @@ import {
   Tab,
   Tabs,
   Text,
+  type KeyValueItem,
   type PanelContext
 } from 'orca';
+import { t, type PanelMessageKey } from './i18n';
 import type {
   CompileResult,
   DeploySkillResult,
@@ -42,12 +46,29 @@ const outlineAtom = atom<OutlineResult | null>(null);
 const doctorAtom = atom<WordDoctorResult | null>(null);
 const skillDeployAtom = atom<DeploySkillResult | null>(null);
 
+function tr(key: PanelMessageKey): string {
+  return t(env.locale, key);
+}
+
+/** Orca and the worker may spell one path differently (separator, drive-letter case, trailing slash). */
+function samePath(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return norm(a) === norm(b);
+}
+
+/** `claude · claude-opus-5-5 · high`, dropping whatever is not selected; null while no agent is active. */
+function activeAgentLabel(agent: TypwriterStatus['activeAgent']): string | null {
+  if (!agent?.provider) return null;
+  return [agent.provider, agent.model, agent.reasoningEffort].filter(Boolean).join(' · ');
+}
+
 async function refreshStatus(): Promise<void> {
   try {
-    const s = await plugin.request('typwriter.status');
+    const s = await plugin.request('typwriter.status', { locale: env.locale });
     set(statusAtom, s);
   } catch (err) {
-    set(noticeAtom, { tone: 'danger', text: `Failed to reach Typwriter worker: ${String((err as Error)?.message || err)}` });
+    set(noticeAtom, { tone: 'danger', text: `${tr('noticeWorkerError')}${String((err as Error)?.message || err)}` });
   }
 }
 
@@ -79,12 +100,12 @@ async function handleOpenWorkbench(): Promise<void> {
     if (res.ok) {
       set(noticeAtom, {
         tone: 'success',
-        text: res.reused ? 'Focused existing Typwriter tab in Orca.' : 'Opened Typwriter workbench in Orca browser tab.'
+        text: res.reused ? tr('noticeFocusedTab') : tr('noticeOpenedTab')
       });
     } else if (res.url) {
       set(noticeAtom, {
         tone: 'warning',
-        text: `Server ready at ${res.url}. Could not open Orca tab automatically (${res.error ?? 'use External Browser'}).`
+        text: `${tr('noticeTabFallback')} (${res.error ?? res.url})`
       });
     } else {
       set(noticeAtom, { tone: 'danger', text: res.error ?? 'Failed to open workbench.' });
@@ -115,7 +136,7 @@ async function handleSyncWorkspace(): Promise<void> {
     set(statusAtom, s);
     set(noticeAtom, {
       tone: s.activeRoot ? 'success' : 'warning',
-      text: s.activeRoot ? `Bound workspace: ${s.activeRoot}` : 'No focused Orca workspace path found.'
+      text: s.activeRoot ? `${tr('noticeBoundWorkspace')}${s.activeRoot}` : tr('noticeNoFocusedWorkspace')
     });
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
@@ -131,8 +152,26 @@ async function handlePickFolder(): Promise<void> {
     const res = await plugin.request('typwriter.pickFolder', undefined, { timeoutMs: 120000 });
     set(statusAtom, res.status);
     if (res.picked) {
-      set(noticeAtom, { tone: 'success', text: `Selected folder: ${res.picked}` });
+      set(noticeAtom, { tone: 'success', text: `${tr('noticeSelectedFolder')}${res.picked}` });
     }
+  } catch (err) {
+    set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
+  } finally {
+    set(busyActionAtom, null);
+  }
+}
+
+/** One-click bind from the Orca Workspaces list. */
+async function handleBindFolder(path: string): Promise<void> {
+  set(busyActionAtom, 'bind');
+  set(noticeAtom, null);
+  try {
+    const s = await plugin.request('typwriter.bindFolder', { path });
+    set(statusAtom, s);
+    set(noticeAtom, {
+      tone: s.activeRoot ? 'success' : 'warning',
+      text: s.activeRoot ? `${tr('noticeBoundWorkspace')}${s.activeRoot}` : path
+    });
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
   } finally {
@@ -148,9 +187,12 @@ async function handleCompile(): Promise<void> {
     set(statusAtom, res.status);
     const c: CompileResult = res.compile;
     if (c.ok) {
-      set(noticeAtom, { tone: 'success', text: `Compiled ${c.main ?? 'paper'} -> ${c.rel ?? 'PDF'} (${c.ms ?? 0}ms)` });
+      set(noticeAtom, {
+        tone: 'success',
+        text: `${tr('noticeCompiledPrefix')}${c.main ?? 'paper'} -> ${c.rel ?? 'PDF'} (${c.ms ?? 0}ms)`
+      });
     } else {
-      set(noticeAtom, { tone: 'danger', text: c.detail || c.error || 'Compilation failed.' });
+      set(noticeAtom, { tone: 'danger', text: c.detail || c.error || tr('compileErrorTitle') });
     }
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
@@ -161,13 +203,13 @@ async function handleCompile(): Promise<void> {
 
 async function handleInstallToolchain(): Promise<void> {
   set(busyActionAtom, 'install');
-  set(noticeAtom, { tone: 'neutral', text: 'Downloading Tinymist & Typst into ~/.orca-typwriter/bin…' });
+  set(noticeAtom, { tone: 'neutral', text: tr('noticeDownloading') });
   try {
     const res = await plugin.request('typwriter.installToolchain', undefined, { timeoutMs: 120000 });
     set(statusAtom, res.status);
     set(noticeAtom, {
       tone: res.ok ? 'success' : 'danger',
-      text: res.ok ? 'Tinymist & Typst installed successfully.' : `Install failed: ${res.error ?? 'unknown error'}`
+      text: res.ok ? tr('noticeInstallOk') : `${tr('noticeInstallFail')}${res.error ?? 'unknown error'}`
     });
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
@@ -192,9 +234,23 @@ async function handleDeploySkill(): Promise<void> {
   set(busyActionAtom, 'skill');
   try {
     const res = await plugin.request('typwriter.deployWordSkill');
-    set(skillDeployAtom, res);
+    if (res.status) set(statusAtom, res.status);
+    set(skillDeployAtom, { ...res, action: 'install' });
   } catch (err) {
-    set(skillDeployAtom, { ok: false, error: String((err as Error)?.message || err) });
+    set(skillDeployAtom, { ok: false, action: 'install', error: String((err as Error)?.message || err) });
+  } finally {
+    set(busyActionAtom, null);
+  }
+}
+
+async function handleRemoveSkill(): Promise<void> {
+  set(busyActionAtom, 'skill-remove');
+  try {
+    const res = await plugin.request('typwriter.removeWordSkill');
+    if (res.status) set(statusAtom, res.status);
+    set(skillDeployAtom, { ...res, action: 'remove' });
+  } catch (err) {
+    set(skillDeployAtom, { ok: false, action: 'remove', error: String((err as Error)?.message || err) });
   } finally {
     set(busyActionAtom, null);
   }
@@ -211,9 +267,31 @@ export function setup(ctx: PanelContext): void {
 
 function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
   const compile = status.lastCompile;
+  const agent = activeAgentLabel(status.activeAgent);
+  const workspaces = status.orcaWorkspaces ?? [];
+  const info: KeyValueItem[] = [
+    {
+      label: tr('kvWorkbenchUrl'),
+      value: status.running ? `http://127.0.0.1:${status.port}` : tr('kvIdle'),
+      tone: status.running ? 'success' : 'neutral',
+      code: status.running
+    },
+    {
+      label: tr('kvPaperRoot'),
+      value: status.activeRoot ?? tr('kvNotBound'),
+      tone: status.activeRoot ? 'neutral' : 'warning',
+      code: Boolean(status.activeRoot)
+    },
+    {
+      label: tr('kvEntryFile'),
+      value: status.mainFile ?? tr('kvNoTyp'),
+      code: Boolean(status.mainFile)
+    }
+  ];
+  if (agent) info.push({ label: tr('kvActiveAgent'), value: agent, tone: 'accent' });
   return (
     <Stack gap="md">
-      <Card title="Paper Workbench" description="Full 3-column WYSIWYG + live tinymist preview inside Orca.">
+      <Card title={tr('cardWorkbenchTitle')} description={tr('cardWorkbenchDesc')}>
         <Stack gap="sm">
           <Row gap="xs" wrap>
             <Button
@@ -223,47 +301,45 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
               disabled={busy !== null}
               onPress={handleOpenWorkbench}
             >
-              Open Workbench
+              {tr('btnOpenWorkbench')}
             </Button>
             {status.workbenchUrl ? (
               <Button variant="outline" icon="globe" disabled={busy !== null} onPress={handleOpenExternal}>
-                Browser
+                {tr('btnExternalBrowser')}
               </Button>
             ) : null}
           </Row>
-          <KeyValue
-            items={[
-              {
-                label: 'Workbench URL',
-                value: status.running ? `http://127.0.0.1:${status.port}` : 'Idle (starts on open)',
-                tone: status.running ? 'success' : 'neutral',
-                code: status.running
-              },
-              {
-                label: 'Paper Root',
-                value: status.activeRoot ?? 'Not bound',
-                tone: status.activeRoot ? 'neutral' : 'warning',
-                code: Boolean(status.activeRoot)
-              },
-              {
-                label: 'Entry File',
-                value: status.mainFile ?? 'No .typ detected',
-                code: Boolean(status.mainFile)
-              }
-            ]}
-          />
+          <KeyValue items={info} />
           <Row gap="xs" wrap>
             <Button variant="outline" size="sm" icon="refresh" disabled={busy !== null} onPress={handleSyncWorkspace}>
-              Sync Orca Workspace
+              {tr('btnSyncWorkspace')}
             </Button>
             <Button variant="ghost" size="sm" icon="folder" disabled={busy !== null} onPress={handlePickFolder}>
-              Browse Folder
+              {tr('btnBrowseFolder')}
             </Button>
           </Row>
         </Stack>
       </Card>
 
-      <Card title="Build & Diagnostics">
+      {workspaces.length > 0 ? (
+        <Card title={tr('cardOrcaWorkspacesTitle')} description={tr('cardOrcaWorkspacesDesc')}>
+          <List label={tr('cardOrcaWorkspacesTitle')}>
+            {workspaces.map((w) => (
+              <ListItem
+                key={w.id}
+                title={w.name}
+                description={w.path}
+                icon="folder"
+                current={samePath(w.path, status.activeRoot)}
+                disabled={busy !== null}
+                onPress={() => void handleBindFolder(w.path)}
+              />
+            ))}
+          </List>
+        </Card>
+      ) : null}
+
+      <Card title={tr('cardBuildTitle')}>
         <Stack gap="sm">
           <Row gap="xs" align="center" justify="between">
             <Button
@@ -273,21 +349,22 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
               disabled={busy !== null || !status.activeRoot}
               onPress={handleCompile}
             >
-              {busy === 'compile' || status.compiling ? 'Compiling…' : 'Compile Paper'}
+              {busy === 'compile' || status.compiling ? tr('btnCompiling') : tr('btnCompile')}
             </Button>
             {compile ? (
               <Badge tone={compile.ok ? 'success' : 'danger'}>
-                {compile.ok ? `OK · ${compile.ms ?? 0}ms` : 'Failed'}
+                {compile.ok ? `OK · ${compile.ms ?? 0}ms` : tr('badgeFailed')}
               </Badge>
             ) : null}
           </Row>
           {compile && compile.ok && compile.rel ? (
             <Text size="xs" muted>
-              Output: {compile.rel}
+              {tr('outputPrefix')}
+              {compile.rel}
             </Text>
           ) : null}
           {compile && !compile.ok ? (
-            <Callout tone="danger" title={compile.error ?? 'Compile error'}>
+            <Callout tone="danger" title={compile.error ?? tr('compileErrorTitle')}>
               <Code block>{compile.detail ?? compile.error ?? 'Unknown error'}</Code>
             </Callout>
           ) : null}
@@ -295,15 +372,15 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
       </Card>
 
       {status.typFiles.length > 0 ? (
-        <Card title={`Typst Files (${status.typFiles.length})`}>
-          <List label="Typst files">
+        <Card title={`${tr('cardFilesTitle')} (${status.typFiles.length})`}>
+          <List label={tr('cardFilesTitle')}>
             {status.typFiles.slice(0, 12).map((f) => (
               <ListItem
                 key={f}
                 title={f}
                 icon="file-text"
                 current={f === status.mainFile}
-                description={f === status.mainFile ? 'Main entry' : undefined}
+                description={f === status.mainFile ? tr('mainEntryTag') : undefined}
               />
             ))}
           </List>
@@ -318,44 +395,40 @@ function OutlineTab(status: TypwriterStatus, outline: OutlineResult | null, busy
     <Stack gap="md">
       <Row justify="between" align="center">
         <Text size="sm" weight="medium">
-          {outline?.file ?? status.mainFile ?? 'No .typ file selected'}
+          {outline?.file ?? status.mainFile ?? tr('noFileSelected')}
         </Text>
         <Button size="sm" variant="outline" icon="refresh" disabled={busy !== null} onPress={refreshOutline}>
-          Scan
+          {tr('btnScan')}
         </Button>
       </Row>
 
       {!outline ? (
-        <EmptyState
-          title="Outline not scanned yet"
-          description="Scan the active .typ entry to inspect headings, labels, citations, and figures."
-          icon="book"
-        >
+        <EmptyState title={tr('emptyOutlineTitle')} description={tr('emptyOutlineDesc')} icon="book">
           <Button variant="solid" tone="accent" disabled={busy !== null} onPress={refreshOutline}>
-            Scan Outline
+            {tr('btnScanOutline')}
           </Button>
         </EmptyState>
       ) : !outline.ok ? (
-        <Callout tone="warning" title="Could not parse outline">
-          <Text size="xs">{outline.error ?? 'No active .typ file.'}</Text>
+        <Callout tone="warning" title={tr('outlineParseError')}>
+          <Text size="xs">{outline.error ?? tr('noFileSelected')}</Text>
         </Callout>
       ) : (
         <Stack gap="sm">
           <KeyValue
             items={[
-              { label: 'Headings', value: outline.headings.length },
-              { label: 'Labels', value: outline.labelsCount },
-              { label: 'Citations', value: outline.citationsCount },
-              { label: 'Figures', value: outline.figuresCount }
+              { label: tr('kvHeadings'), value: outline.headings.length },
+              { label: tr('kvLabels'), value: outline.labelsCount },
+              { label: tr('kvCitations'), value: outline.citationsCount },
+              { label: tr('kvFigures'), value: outline.figuresCount }
             ]}
           />
           <Separator />
           {outline.headings.length === 0 ? (
             <Text muted size="xs">
-              No headings found in {outline.file}.
+              {tr('noHeadingsFound')}
             </Text>
           ) : (
-            <List label="Document headings">
+            <List label={tr('kvHeadings')}>
               {outline.headings.slice(0, 40).map((h) => (
                 <ListItem
                   key={`${h.line}:${h.title}`}
@@ -379,20 +452,21 @@ function ToolchainTab(
   busy: string | null
 ) {
   const { tinymist, typst, l2wordBundled } = status.toolchain;
+  const skillInstalled = Boolean(status.wordSkillInstalled);
   return (
     <Stack gap="md">
-      <Card title="Typst & Tinymist" description="Required for live preview, LSP diagnostics, and PDF export.">
+      <Card title={tr('cardTypstTitle')} description={tr('cardTypstDesc')}>
         <Stack gap="sm">
           <KeyValue
             items={[
               {
-                label: 'Tinymist',
-                value: tinymist.available ? (tinymist.version ?? 'Available') : 'Missing',
+                label: tr('kvTinymist'),
+                value: tinymist.available ? (tinymist.version ?? tr('availableFallback')) : tr('missing'),
                 tone: tinymist.available ? 'success' : 'danger'
               },
               {
-                label: 'Typst CLI',
-                value: typst.available ? (typst.version ?? 'Available') : 'Missing (falls back to tinymist)',
+                label: tr('kvTypstCli'),
+                value: typst.available ? (typst.version ?? tr('availableFallback')) : tr('missingFallbackTinymist'),
                 tone: typst.available ? 'success' : 'warning'
               }
             ]}
@@ -404,45 +478,66 @@ function ToolchainTab(
             disabled={busy !== null}
             onPress={handleInstallToolchain}
           >
-            {busy === 'install' ? 'Installing…' : tinymist.available ? 'Reinstall / Update Binaries' : 'Install Tinymist & Typst'}
+            {busy === 'install'
+              ? tr('btnInstalling')
+              : tinymist.available
+                ? tr('btnReinstallBinaries')
+                : tr('btnInstallBinaries')}
           </Button>
         </Stack>
       </Card>
 
-      <Card
-        title="Word Export (MathType / L2Word)"
-        description="Convert .typ papers to .docx with editable Equation.DSMT4 objects and zero OMML."
-      >
+      <Card title={tr('cardWordTitle')} description={tr('cardWordDesc')}>
         <Stack gap="sm">
           <KeyValue
             items={[
               {
-                label: 'L2Word Bundle',
-                value: l2wordBundled ? 'Bundled (MIT)' : 'Missing',
+                label: tr('kvL2Word'),
+                value: l2wordBundled ? tr('kvBundledMit') : tr('kvMissing'),
                 tone: l2wordBundled ? 'success' : 'danger'
+              },
+              {
+                label: tr('kvGlobalSkill'),
+                value: skillInstalled ? tr('kvInstalledAt') : tr('kvNotInstalledOptIn'),
+                tone: skillInstalled ? 'success' : 'neutral'
               }
             ]}
           />
           <Row gap="xs" wrap>
             <Button size="sm" variant="outline" icon="wrench" disabled={busy !== null} onPress={handleWordDoctor}>
-              {busy === 'doctor' ? 'Checking…' : 'Run Doctor'}
+              {busy === 'doctor' ? tr('btnChecking') : tr('btnRunDoctor')}
             </Button>
-            <Button size="sm" variant="ghost" icon="package" disabled={busy !== null} onPress={handleDeploySkill}>
-              Install Agent Skill
-            </Button>
+            {skillInstalled ? (
+              <Button size="sm" variant="ghost" icon="trash" disabled={busy !== null} onPress={handleRemoveSkill}>
+                {tr('btnRemoveSkill')}
+              </Button>
+            ) : (
+              <Button size="sm" variant="ghost" icon="package" disabled={busy !== null} onPress={handleDeploySkill}>
+                {tr('btnInstallSkill')}
+              </Button>
+            )}
           </Row>
           {doctor ? (
             <Callout
               tone={doctor.ok && !doctor.blocked ? 'success' : 'warning'}
-              title={doctor.ok && !doctor.blocked ? 'Word + MathType ready' : 'Environment check reported issues'}
+              title={doctor.ok && !doctor.blocked ? tr('doctorReadyTitle') : tr('doctorWarnTitle')}
             >
               <Text size="xs">
-                {doctor.error ?? (doctor.blocked ? 'Some dependencies are missing; check report details.' : 'All checks passed.')}
+                {doctor.error ?? (doctor.blocked ? tr('doctorWarnBody') : tr('doctorOkBody'))}
               </Text>
             </Callout>
           ) : null}
           {skillRes ? (
-            <Callout tone={skillRes.ok ? 'success' : 'danger'} title={skillRes.ok ? 'Skill deployed' : 'Deploy failed'}>
+            <Callout
+              tone={skillRes.ok ? 'success' : 'danger'}
+              title={
+                skillRes.ok
+                  ? skillRes.action === 'remove'
+                    ? tr('skillRemovedTitle')
+                    : tr('skillInstalledTitle')
+                  : tr('skillFailedTitle')
+              }
+            >
               <Text size="xs">{skillRes.message ?? skillRes.error ?? skillRes.path ?? ''}</Text>
             </Callout>
           ) : null}
@@ -465,9 +560,9 @@ export default function Panel() {
     return (
       <Stack gap="md">
         <Row gap="sm" align="center">
-          <Spinner label="Loading Typwriter" />
+          <Spinner label={tr('loadingSpinner')} />
           <Text muted size="sm">
-            Connecting to Typwriter worker…
+            {tr('connecting')}
           </Text>
         </Row>
       </Stack>
@@ -477,8 +572,10 @@ export default function Panel() {
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading level={2}>Typwriter</Heading>
-        <Badge tone={status.running ? 'success' : 'neutral'}>{status.running ? 'Live' : 'Ready'}</Badge>
+        <Heading level={2}>{tr('heading')}</Heading>
+        <Badge tone={status.running ? 'success' : 'neutral'}>
+          {status.running ? tr('badgeLive') : tr('badgeReady')}
+        </Badge>
       </Row>
 
       {notice ? (
@@ -487,14 +584,14 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      <Tabs label="Typwriter sections" value={tab} onChange={(v) => set(activeTabAtom, v)}>
-        <Tab value="workbench" label="Workbench" icon="file-text">
+      <Tabs label={tr('heading')} value={tab} onChange={(v) => set(activeTabAtom, v)}>
+        <Tab value="workbench" label={tr('tabWorkbench')} icon="file-text">
           {WorkbenchTab(status, busy)}
         </Tab>
-        <Tab value="outline" label="Outline" icon="book">
+        <Tab value="outline" label={tr('tabOutline')} icon="book">
           {OutlineTab(status, outline, busy)}
         </Tab>
-        <Tab value="toolchain" label="Toolchain" icon="wrench">
+        <Tab value="toolchain" label={tr('tabToolchain')} icon="wrench">
           {ToolchainTab(status, doctor, skillRes, busy)}
         </Tab>
       </Tabs>

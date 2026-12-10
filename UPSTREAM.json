@@ -1,0 +1,16 @@
+{
+  "upstreamRepository": "https://github.com/Fisfzy/dsh-typwriter",
+  "upstreamCommit": "24d1fd07c3569387640097ee07eff4aae5713cae",
+  "syncedAt": "2026-12-10T11:30:00.000Z",
+  "reproduceSteps": [
+    "git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter",
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter @texpile/editor build",
+    "node plugin/dsh-typwriter/scripts/prune-app.mjs apps/texpile-editor/build",
+    "Copy apps/texpile-editor/build/* into plugin/typwriter-orca/app/"
+  ],
+  "artifacts": {
+    "app/index.html": "6ef63d9cb532b126f9e3c34508239e92b515cd739afb0a4c863ad7e6b34e0340",
+    "app/assets/texpile_typst_syntax_wasm_bg-CvJdeJMF.wasm": "106d91c45be5abcaf167e0767b438dd790fe594d69f1c1451fdfe7dff9718bfa"
+  }
+}

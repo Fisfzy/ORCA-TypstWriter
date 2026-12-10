@@ -35,8 +35,12 @@ const typeOf = (p) => TYPES[extname(p).toLowerCase()] || 'application/octet-stre
 /** 判断 child 是否在 root 之内（防止 ../ 逃逸） */
 export function inside(root, child) {
   if (!root) return false;
-  const r = resolve(root);
-  const c = resolve(child);
+  let r = resolve(root);
+  let c = resolve(child);
+  if (process.platform === 'win32') {
+    r = r.toLowerCase();
+    c = c.toLowerCase();
+  }
   return c === r || c.startsWith(r.endsWith(sep) ? r : r + sep);
 }
 
@@ -68,8 +72,6 @@ export async function serveFileBytes(req, res, { allowedRoots }) {
   const range = req.headers.range;
   const baseHeaders = {
     'content-type': typeOf(path),
-    // CORS：同源本不需要，但 pdf.js 在 worker 里可能以 no-cors 之外的形态取
-    'access-control-allow-origin': '*',
     'accept-ranges': 'bytes',
     etag,
     // no-cache（不是 no-store）：允许 304，PDF 重载才不会全量重下

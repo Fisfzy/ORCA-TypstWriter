@@ -4,10 +4,13 @@
  * into this standalone Orca plugin directory.
  *
  * NEVER modifies anything in ../dsh-typwriter or ../../publish.
- * Excludes bin/ (Orca enforces a 50 MiB plugin bundle limit; tinymist/typst are
- * resolved from PATH, ~/.orca-typwriter/bin, or downloaded on demand).
+ * Preserves Orca-owned hardened modules (src/browser/shim.js, src/host/state.js,
+ * src/host/static.js, src/host/dialog.js, src/host/fsops.js, src/host/tinymist.js) and records exact
+ * upstream provenance in UPSTREAM.json for reproducible builds.
  */
-import { copyFile, cp, mkdir, rm, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { copyFile, cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,11 +20,10 @@ const ORCA_ROOT = resolve(HERE, '..');
 const DSH_ROOT = resolve(process.env.DSH_TYPWRITER_DIR || join(ORCA_ROOT, '..', 'dsh-typwriter'));
 const PUBLISH_ROOT = resolve(process.env.TYPWRITER_PUBLISH_DIR || join(ORCA_ROOT, '..', '..', 'publish'));
 
-/** Host modules copied verbatim from dsh-typwriter (Orca owns state.js & dialog.js) */
+/** Platform-neutral host modules copied verbatim; Orca owns state.js, static.js, dialog.js, fsops.js, tinymist.js */
 const HOST_FILES = [
   'acp.js',
   'agentlist.js',
-  'fsops.js',
   'host-build.js',
   'log.js',
   'lsp.js',
@@ -32,9 +34,7 @@ const HOST_FILES = [
   'programs.js',
   'rpc.js',
   'search-worker.js',
-  'static.js',
   'term.js',
-  'tinymist.js',
   'typst-compile.js',
   'watch.js',
   'wordexport.js'
@@ -47,6 +47,19 @@ async function copyDirClean(src, dst) {
   await cp(src, dst, { recursive: true, force: true });
 }
 
+async function sha256(file) {
+  const buf = await readFile(file);
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function gitHead(repoDir) {
+  try {
+    return execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   if (!existsSync(DSH_ROOT)) {
     throw new Error(`DSH upstream not found at ${DSH_ROOT}. Set DSH_TYPWRITER_DIR to override.`);
@@ -56,12 +69,7 @@ async function main() {
   await copyDirClean(join(DSH_ROOT, 'app'), join(ORCA_ROOT, 'app'));
   console.log('[sync] app/ synced');
 
-  // 2. Browser preload shim
-  await mkdir(join(ORCA_ROOT, 'src', 'browser'), { recursive: true });
-  await copyFile(join(DSH_ROOT, 'src', 'browser', 'shim.js'), join(ORCA_ROOT, 'src', 'browser', 'shim.js'));
-  console.log('[sync] src/browser/shim.js synced');
-
-  // 3. Shared host modules (read-only copy; Orca keeps its own state.js & dialog.js)
+  // 2. Shared platform-neutral host modules (Orca-hardened fsops/tinymist/dialog/state/static/shim are preserved)
   await mkdir(join(ORCA_ROOT, 'src', 'host'), { recursive: true });
   for (const name of HOST_FILES) {
     const src = join(DSH_ROOT, 'src', 'host', name);
@@ -71,17 +79,16 @@ async function main() {
     }
     await copyFile(src, join(ORCA_ROOT, 'src', 'host', name));
   }
-  console.log(`[sync] ${HOST_FILES.length} src/host/*.js modules synced`);
+  console.log(`[sync] ${HOST_FILES.length} neutral src/host/*.js modules synced`);
 
-  // 4. L2Word (MIT) MathType Word export vendor
+  // 3. L2Word (MIT) MathType Word export vendor
   if (existsSync(join(DSH_ROOT, 'vendor', 'L2Word'))) {
     await copyDirClean(join(DSH_ROOT, 'vendor', 'L2Word'), join(ORCA_ROOT, 'vendor', 'L2Word'));
-    // Remove test artifacts inside vendor/L2Word/tests if present to keep file count lean
     await rm(join(ORCA_ROOT, 'vendor', 'L2Word', '.git'), { recursive: true, force: true });
     console.log('[sync] vendor/L2Word/ synced');
   }
 
-  // 5. Original Typwriter PNG icon (512x512) & AGPL-3.0 LICENSE
+  // 4. Original Typwriter PNG icon (512x512) & AGPL-3.0 LICENSE
   await mkdir(join(ORCA_ROOT, 'assets'), { recursive: true });
   const iconPng = join(PUBLISH_ROOT, 'electron', 'icon.png');
   if (existsSync(iconPng)) {
@@ -94,8 +101,30 @@ async function main() {
     console.log('[sync] LICENSE (AGPL-3.0) synced');
   }
 
+  // 5. Record upstream commit + key artifact digests for auditability
+  const { readdir } = await import('node:fs/promises');
+  const assetFiles = await readdir(join(ORCA_ROOT, 'app', 'assets')).catch(() => []);
+  const wasmFile = assetFiles.find((f) => /^texpile_typst_syntax_wasm_bg-.*\.wasm$/.test(f));
+  const provenance = {
+    upstreamRepository: 'https://github.com/Fisfzy/dsh-typwriter',
+    upstreamCommit: gitHead(PUBLISH_ROOT),
+    syncedAt: new Date().toISOString(),
+    reproduceSteps: [
+      'git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter',
+      'pnpm install --frozen-lockfile',
+      'pnpm --filter @texpile/editor build',
+      'node plugin/dsh-typwriter/scripts/prune-app.mjs apps/texpile-editor/build',
+      'Copy apps/texpile-editor/build/* into plugin/typwriter-orca/app/'
+    ],
+    artifacts: {
+      'app/index.html': await sha256(join(ORCA_ROOT, 'app', 'index.html')),
+      ...(wasmFile ? { [`app/assets/${wasmFile}`]: await sha256(join(ORCA_ROOT, 'app', 'assets', wasmFile)) } : {})
+    }
+  };
+  await writeFile(join(ORCA_ROOT, 'UPSTREAM.json'), JSON.stringify(provenance, null, 2) + '\n', 'utf8');
+
   const st = await stat(join(ORCA_ROOT, 'app', 'index.html'));
-  console.log(`[sync] done (app/index.html ${st.size} B)`);
+  console.log(`[sync] done (app/index.html ${st.size} B, UPSTREAM.json updated)`);
 }
 
 main().catch((err) => {

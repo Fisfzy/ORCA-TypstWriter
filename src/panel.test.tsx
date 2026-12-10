@@ -1,5 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing';
 import * as panelModule from './panel';
+import type { TypwriterStatus } from './protocol';
 
 let panel: TestPanel | undefined;
 afterEach(() => panel?.unmount());
@@ -21,6 +22,16 @@ const sampleStatus = {
     l2wordBundled: true
   }
 };
+
+const orcaWorkspaces = [
+  { id: 'ws-1', name: 'demo', path: '/papers/demo', kind: 'folder' },
+  { id: 'ws-2', name: 'demo-review', path: '/papers/demo-review', kind: 'worktree' }
+];
+const activeAgent = { provider: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' };
+const noActiveAgent = { provider: null, model: null, reasoningEffort: null };
+
+/** A workspace row: with `onPress` Orca draws a ListItem as a button named after its title. */
+const workspaceRow = (name: string) => ({ role: 'button', label: name });
 
 test('renders workbench status and opens workbench on button press', async () => {
   let openCalls = 0;
@@ -59,6 +70,133 @@ test('compiles paper and displays diagnostics on error', async () => {
   panel = await mount(panelModule, { host });
   await panel.press({ role: 'button', text: /Compile Paper/ });
   assert.ok(panel.find({ text: /missing brace/ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('binds an Orca workspace in one click and shows the refreshed status', async () => {
+  const bound: TypwriterStatus = {
+    ...sampleStatus,
+    activeRoot: '/papers/demo-review',
+    mainFile: 'paper.typ',
+    orcaWorkspaces,
+    activeAgent
+  };
+  const bindInputs: unknown[] = [];
+  const host = mockHost({
+    requests: {
+      'typwriter.status': { ...sampleStatus, orcaWorkspaces, activeAgent },
+      'typwriter.bindFolder': (input) => {
+        bindInputs.push(input);
+        return bound;
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  // Both new surfaces are drawn before anything is pressed.
+  assert.ok(panel.find({ type: 'KeyValue', text: /Active Agent claude · claude-opus-5-5 · high/ }));
+  assert.ok(panel.find({ ...workspaceRow('demo-review'), text: /\/papers\/demo-review/ }));
+  assert.deepEqual(bindInputs, []);
+
+  await panel.press(workspaceRow('demo-review'));
+
+  assert.deepEqual(bindInputs, [{ path: '/papers/demo-review' }]);
+  assert.ok(panel.find({ text: /Bound workspace: \/papers\/demo-review/ }));
+  // The status on screen is the one bindFolder answered with.
+  assert.ok(panel.find({ type: 'KeyValue', text: /Paper Root \/papers\/demo-review/ }));
+  assert.ok(panel.find({ type: 'KeyValue', text: /Entry File paper\.typ/ }));
+  assert.equal(panel.find(workspaceRow('demo'))?.props.current, false);
+  assert.equal(panel.find(workspaceRow('demo-review'))?.props.current, true);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+  assert.deepEqual(host.refusals, []);
+});
+
+test('marks only the bound workspace current, whatever way each side spells its path', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': {
+        ...sampleStatus,
+        activeRoot: 'D:\\Papers\\Demo\\',
+        orcaWorkspaces: [
+          { id: 'ws-1', name: 'demo', path: 'd:/papers/demo', kind: 'worktree' },
+          { id: 'ws-2', name: 'demo-review', path: 'D:\\papers\\demo-review', kind: 'worktree' }
+        ],
+        activeAgent: { provider: 'codex', model: null, reasoningEffort: null }
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  assert.equal(panel.find(workspaceRow('demo'))?.props.current, true);
+  assert.equal(panel.find(workspaceRow('demo-review'))?.props.current, false);
+  // A provider without a model still names the agent.
+  assert.ok(panel.find({ type: 'KeyValue', text: /Entry File main\.typ Active Agent codex$/ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('hides the Orca Workspaces card and Active Agent row when the host reports none', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': { ...sampleStatus, orcaWorkspaces: [], activeAgent: noActiveAgent }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  assert.equal(panel.find({ text: /Orca Workspaces/ }), null);
+  assert.equal(panel.find({ type: 'KeyValue', text: /Active Agent/ }), null);
+  assert.ok(panel.find({ type: 'KeyValue', text: /Entry File main\.typ$/ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('reports a failed bind as a notice and keeps the panel usable', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': { ...sampleStatus, orcaWorkspaces, activeAgent },
+      'typwriter.bindFolder': () => {
+        throw new Error('Directory does not exist: /papers/demo-review');
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  await panel.press(workspaceRow('demo-review'));
+  assert.ok(panel.find({ text: /Directory does not exist: \/papers\/demo-review/ }));
+  // The binding on screen before the failure is untouched, and the rows are pressable again.
+  assert.equal(panel.find(workspaceRow('demo'))?.props.current, true);
+  assert.equal(panel.find(workspaceRow('demo-review'))?.disabled, false);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('adapts UI language to Orca locale (zh-CN) and exposes global skill removal', async () => {
+  let removed = false;
+  const host = mockHost({
+    requests: {
+      'typwriter.status': { ...sampleStatus, wordSkillInstalled: true },
+      'typwriter.removeWordSkill': () => {
+        removed = true;
+        return {
+          ok: true,
+          action: 'remove',
+          removed: true,
+          message: '已移除 ~/.agents/skills/l2word-typst',
+          status: { ...sampleStatus, wordSkillInstalled: false }
+        };
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host, locale: 'zh-CN' });
+  assert.ok(panel.find({ text: /论文工作台/ }));
+  assert.ok(panel.find({ role: 'button', text: /打开工作台/ }));
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  await panel.press({ role: 'button', text: /卸载全局技能/ });
+  assert.equal(removed, true);
+  assert.ok(panel.find({ text: /已卸载全局技能/ }));
   assert.deepEqual(panel.errors, []);
   assert.deepEqual(panel.refusals, []);
 });

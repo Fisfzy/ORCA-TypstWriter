@@ -1,12 +1,284 @@
-// dsh-typwriter 浏览器 shim：等价于 Texpile 的 electron/src/preload.ts。
+// typwriter-orca 浏览器 shim：等价于 Texpile 的 electron/src/preload.ts。
 // 在 Texpile 应用模块之前加载，把 window.texpileNative / texpileTerminal 等全局补齐，
-// 全部调用转发到宿主 /typwriter/api/rpc，单向下发走 /typwriter/api/events 的 SSE。
+// 全部调用转发到宿主 /typwriter/api/rpc，单向下发走 /typwriter/api/events 的 SSE，
+// Orca 原生会话（window.texpileSession）走 /typwriter/api/orca-session 的 HTTP + SSE。
 (function () {
   'use strict';
   if (window.__TYPWRITER_SHIM__) return;
   window.__TYPWRITER_SHIM__ = true;
 
+  // Strip ?token= from the address bar immediately so session tokens never linger in history or screenshots.
+  try {
+    var parsedUrl = new URL(window.location.href);
+    if (parsedUrl.searchParams.has('token')) {
+      parsedUrl.searchParams.delete('token');
+      var cleanSearch = parsedUrl.searchParams.toString();
+      var cleanHref = parsedUrl.pathname + (cleanSearch ? '?' + cleanSearch : '') + parsedUrl.hash;
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(window.history.state, '', cleanHref);
+      }
+    }
+  } catch (e) {
+    /* ignore */
+  }
+
   var RPC = '/typwriter/api/rpc';
+
+  function shimLocale() {
+    var raw = String(
+      window.__TYPWRITER_LOCALE__ ||
+        (document && document.documentElement && document.documentElement.lang) ||
+        'en'
+    )
+      .trim()
+      .toLowerCase();
+    if (raw.indexOf('zh') === 0) {
+      if (raw.indexOf('hant') >= 0 || raw.indexOf('-tw') >= 0 || raw.indexOf('-hk') >= 0 || raw.indexOf('-mo') >= 0) {
+        return 'zh-Hant';
+      }
+      return 'zh-Hans';
+    }
+    if (raw.indexOf('de') === 0) return 'de';
+    if (raw.indexOf('pt') === 0) return 'pt-BR';
+    return 'en';
+  }
+
+  var SHIM_COPY = {
+    'zh-Hans': {
+      hostNeedsRestart: '这个功能需要更新后的宿主代码：请重启 Orca，或在「插件」页把 Typwriter 关掉再打开。',
+      sessionExpired: '写作台与宿主的连接已失效（宿主可能刚重启过）。请在 Orca 侧栏重新打开写作台。',
+      browseNonJson: '宿主返回了非 JSON 响应（HTTP {status}）',
+      requestFailed: '请求失败',
+      requestTimeout: '请求超时（20s）',
+      chooseFile: '选择文件',
+      chooseFolder: '选择文件夹',
+      choosePaperFolder: '选择论文文件夹',
+      chooseExportDir: '选择导出目录',
+      saveTitle: '保存',
+      cancel: '取消',
+      upOneLevel: '↑ 上一级',
+      pathPlaceholder: '输入绝对路径，回车跳转',
+      goBtn: '转到',
+      newFolderBtn: '＋ 新建文件夹',
+      newFolderPlaceholder: '新文件夹名称',
+      createBtn: '创建',
+      selectThisFile: '选择此文件',
+      selectThisFolder: '选择此文件夹',
+      emptyUnreadableDir: '（无法列出这个目录）',
+      emptyNoDrives: '（没有可用的驱动器）',
+      emptyNoMatchFiles: '（这个目录下没有文件夹或匹配的文件）',
+      emptyNoSubfolders: '（这个目录下没有子文件夹）',
+      loading: '载入中…',
+      truncated: '目录项过多，列表已截断',
+      cannotReadDir: '无法读取该目录',
+      alreadyTopLevel: '已经在顶层目录',
+      enterFolderName: '请输入文件夹名称',
+      cannotCreateFolder: '无法创建文件夹',
+      savedToast: '已保存：{path}',
+      synctexUnavailable: 'Typst 没有 SyncTeX 数据；请用右侧「预览」面板点击跳转（tinymist 提供）。',
+      channelUnavailable: '通道不可用',
+      sessionNonJson: 'Orca 会话接口 {ep} 返回了非 JSON 响应（HTTP {status}）',
+      sessionError: 'Orca 会话接口出错: {ep}',
+      sessionTimeout: 'Orca 会话接口超时（{sec}s）: {ep}',
+      sessionFollowConnectFail: '无法连接 Orca 会话流: {msg}',
+      sessionFollowClosed: 'Orca 会话流不可用（会话可能已结束）',
+      sessionFollowDisconnected: 'Orca 会话流断开',
+      hostStaleBanner: '写作台的宿主代码已更新，但 Orca 还在运行旧版本，新功能暂时不可用。请在 Orca 的「插件」页把 Typwriter 关掉再打开，或重启 Orca。',
+      hostStaleDismiss: '知道了'
+    },
+    'zh-Hant': {
+      hostNeedsRestart: '此功能需要更新後的宿主程式碼：請重啟 Orca，或在「外掛」頁將 Typwriter 關閉後再開啟。',
+      sessionExpired: '寫作台與宿主的連線已失效（宿主可能剛重啟）。請在 Orca 側欄重新開啟寫作台。',
+      browseNonJson: '宿主回傳了非 JSON 回應（HTTP {status}）',
+      requestFailed: '請求失敗',
+      requestTimeout: '請求逾時（20s）',
+      chooseFile: '選擇檔案',
+      chooseFolder: '選擇資料夾',
+      choosePaperFolder: '選擇論文資料夾',
+      chooseExportDir: '選擇匯出目錄',
+      saveTitle: '儲存',
+      cancel: '取消',
+      upOneLevel: '↑ 上一層',
+      pathPlaceholder: '輸入絕對路徑，按 Enter 前往',
+      goBtn: '前往',
+      newFolderBtn: '＋ 新增資料夾',
+      newFolderPlaceholder: '新資料夾名稱',
+      createBtn: '建立',
+      selectThisFile: '選擇此檔案',
+      selectThisFolder: '選擇此資料夾',
+      emptyUnreadableDir: '（無法列出此目錄）',
+      emptyNoDrives: '（沒有可用的磁碟機）',
+      emptyNoMatchFiles: '（此目錄下沒有資料夾或相符的檔案）',
+      emptyNoSubfolders: '（此目錄下沒有子資料夾）',
+      loading: '載入中…',
+      truncated: '目錄項目過多，清單已截斷',
+      cannotReadDir: '無法讀取該目錄',
+      alreadyTopLevel: '已在最上層目錄',
+      enterFolderName: '請輸入資料夾名稱',
+      cannotCreateFolder: '無法建立資料夾',
+      savedToast: '已儲存：{path}',
+      synctexUnavailable: 'Typst 沒有 SyncTeX 資料；請使用右側「預覽」面板點擊跳轉（tinymist 提供）。',
+      channelUnavailable: '通道無法使用',
+      sessionNonJson: 'Orca 工作階段介面 {ep} 回傳了非 JSON 回應（HTTP {status}）',
+      sessionError: 'Orca 工作階段介面錯誤: {ep}',
+      sessionTimeout: 'Orca 工作階段介面逾時（{sec}s）: {ep}',
+      sessionFollowConnectFail: '無法連線 Orca 工作階段串流: {msg}',
+      sessionFollowClosed: 'Orca 工作階段串流無法使用（工作階段可能已結束）',
+      sessionFollowDisconnected: 'Orca 工作階段串流中斷',
+      hostStaleBanner: '寫作台的宿主程式碼已更新，但 Orca 仍在執行舊版本。請在 Orca 外掛頁面停用並重新啟用 Typwriter，或重啟 Orca。',
+      hostStaleDismiss: '知道了'
+    },
+    de: {
+      hostNeedsRestart: 'Diese Funktion erfordert neu geladenen Host-Code: Bitte starten Sie Orca neu oder laden Sie Typwriter unter Plugins neu.',
+      sessionExpired: 'Die Verbindung zum Typwriter-Host ist abgelaufen (Host wurde neu gestartet). Bitte öffnen Sie Typwriter erneut über die Orca-Seitenleiste.',
+      browseNonJson: 'Nicht-JSON-Antwort vom Host (HTTP {status})',
+      requestFailed: 'Anfrage fehlgeschlagen',
+      requestTimeout: 'Zeitüberschreitung (20s)',
+      chooseFile: 'Datei auswählen',
+      chooseFolder: 'Ordner auswählen',
+      choosePaperFolder: 'Projektordner auswählen',
+      chooseExportDir: 'Exportordner auswählen',
+      saveTitle: 'Speichern',
+      cancel: 'Abbrechen',
+      upOneLevel: '↑ Nach oben',
+      pathPlaceholder: 'Absoluten Pfad eingeben + Enter',
+      goBtn: 'Öffnen',
+      newFolderBtn: '＋ Neuer Ordner',
+      newFolderPlaceholder: 'Ordnername',
+      createBtn: 'Erstellen',
+      selectThisFile: 'Diese Datei wählen',
+      selectThisFolder: 'Diesen Ordner wählen',
+      emptyUnreadableDir: '(Verzeichnis kann nicht gelesen werden)',
+      emptyNoDrives: '(Keine Laufwerke verfügbar)',
+      emptyNoMatchFiles: '(Keine Unterordner oder passenden Dateien)',
+      emptyNoSubfolders: '(Keine Unterordner)',
+      loading: 'Laden…',
+      truncated: 'Zu viele Einträge; Liste gekürzt',
+      cannotReadDir: 'Verzeichnis konnte nicht gelesen werden',
+      alreadyTopLevel: 'Bereits auf oberster Ebene',
+      enterFolderName: 'Bitte einen Ordnernamen eingeben',
+      cannotCreateFolder: 'Ordner konnte nicht erstellt werden',
+      savedToast: 'Gespeichert: {path}',
+      synctexUnavailable: 'Typst verwendet kein SyncTeX; klicken Sie direkt in der Tinymist-Vorschau rechts.',
+      channelUnavailable: 'Kanal nicht verfügbar',
+      sessionNonJson: 'Orca-Sitzungsendpunkt {ep} lieferte kein JSON (HTTP {status})',
+      sessionError: 'Orca-Sitzungsfehler: {ep}',
+      sessionTimeout: 'Zeitüberschreitung bei Orca-Sitzung ({sec}s): {ep}',
+      sessionFollowConnectFail: 'Verbindung zum Orca-Sitzungsstream fehlgeschlagen: {msg}',
+      sessionFollowClosed: 'Orca-Sitzungsstream nicht verfügbar (Sitzung evtl. beendet)',
+      sessionFollowDisconnected: 'Orca-Sitzungsstream getrennt',
+      hostStaleBanner: 'Der Typwriter-Host wurde aktualisiert, aber Orca führt noch eine ältere Version aus. Bitte Typwriter neu starten.',
+      hostStaleDismiss: 'OK'
+    },
+    'pt-BR': {
+      hostNeedsRestart: 'Este recurso requer código de host atualizado: reinicie o Orca ou recarregue o Typwriter na aba Plugins.',
+      sessionExpired: 'A conexão com o host do Typwriter expirou (o host pode ter sido reiniciado). Reabra pela barra lateral do Orca.',
+      browseNonJson: 'Resposta não JSON do host (HTTP {status})',
+      requestFailed: 'Falha na solicitação',
+      requestTimeout: 'Tempo limite excedido (20s)',
+      chooseFile: 'Selecionar arquivo',
+      chooseFolder: 'Selecionar pasta',
+      choosePaperFolder: 'Selecionar pasta do projeto',
+      chooseExportDir: 'Selecionar pasta de exportação',
+      saveTitle: 'Salvar',
+      cancel: 'Cancelar',
+      upOneLevel: '↑ Acima',
+      pathPlaceholder: 'Digite o caminho absoluto e Enter',
+      goBtn: 'Ir',
+      newFolderBtn: '＋ Nova pasta',
+      newFolderPlaceholder: 'Nome da nova pasta',
+      createBtn: 'Criar',
+      selectThisFile: 'Selecionar este arquivo',
+      selectThisFolder: 'Selecionar esta pasta',
+      emptyUnreadableDir: '(Não foi possível listar este diretório)',
+      emptyNoDrives: '(Nenhuma unidade disponível)',
+      emptyNoMatchFiles: '(Nenhuma subpasta ou arquivo compatível)',
+      emptyNoSubfolders: '(Nenhuma subpasta)',
+      loading: 'Carregando…',
+      truncated: 'Muitos itens; lista truncada',
+      cannotReadDir: 'Não foi possível ler o diretório',
+      alreadyTopLevel: 'Já está no nível raiz',
+      enterFolderName: 'Digite o nome da pasta',
+      cannotCreateFolder: 'Não foi possível criar a pasta',
+      savedToast: 'Salvo: {path}',
+      synctexUnavailable: 'Typst não usa SyncTeX; clique na prévia do tinymist à direita para ir ao código.',
+      channelUnavailable: 'Canal indisponível',
+      sessionNonJson: 'Endpoint de sessão Orca {ep} retornou resposta não JSON (HTTP {status})',
+      sessionError: 'Erro na interface de sessão Orca: {ep}',
+      sessionTimeout: 'Tempo limite na sessão Orca ({sec}s): {ep}',
+      sessionFollowConnectFail: 'Falha ao conectar ao stream da sessão Orca: {msg}',
+      sessionFollowClosed: 'Stream da sessão Orca indisponível (a sessão pode ter terminado)',
+      sessionFollowDisconnected: 'Stream da sessão Orca desconectado',
+      hostStaleBanner: 'O código do host do Typwriter foi atualizado, mas o Orca ainda executa uma versão antiga. Reinicie o plugin ou o Orca.',
+      hostStaleDismiss: 'Entendi'
+    },
+    en: {
+      hostNeedsRestart: 'This feature requires updated host code: restart Orca or reload Typwriter in Plugins.',
+      sessionExpired: 'Typwriter host session expired (the host may have restarted). Reopen Typwriter from the Orca sidebar.',
+      browseNonJson: 'Non-JSON response from host (HTTP {status})',
+      requestFailed: 'Request failed',
+      requestTimeout: 'Request timed out (20s)',
+      chooseFile: 'Choose File',
+      chooseFolder: 'Choose Folder',
+      choosePaperFolder: 'Choose Paper Folder',
+      chooseExportDir: 'Choose Export Folder',
+      saveTitle: 'Save',
+      cancel: 'Cancel',
+      upOneLevel: '↑ Up',
+      pathPlaceholder: 'Enter absolute path and press Enter',
+      goBtn: 'Go',
+      newFolderBtn: '＋ New Folder',
+      newFolderPlaceholder: 'New folder name',
+      createBtn: 'Create',
+      selectThisFile: 'Select This File',
+      selectThisFolder: 'Select This Folder',
+      emptyUnreadableDir: '(Cannot list this directory)',
+      emptyNoDrives: '(No drives available)',
+      emptyNoMatchFiles: '(No subfolders or matching files here)',
+      emptyNoSubfolders: '(No subfolders here)',
+      loading: 'Loading…',
+      truncated: 'Directory truncated at display limit',
+      cannotReadDir: 'Cannot read directory',
+      alreadyTopLevel: 'Already at top level',
+      enterFolderName: 'Please enter a folder name',
+      cannotCreateFolder: 'Cannot create folder',
+      savedToast: 'Saved: {path}',
+      synctexUnavailable: 'Typst does not use SyncTeX; click the live tinymist preview on the right to jump to source.',
+      channelUnavailable: 'Channel unavailable',
+      sessionNonJson: 'Orca session endpoint {ep} returned non-JSON (HTTP {status})',
+      sessionError: 'Orca session error: {ep}',
+      sessionTimeout: 'Orca session timeout ({sec}s): {ep}',
+      sessionFollowConnectFail: 'Failed to connect Orca session stream: {msg}',
+      sessionFollowClosed: 'Orca session stream unavailable (session may have ended)',
+      sessionFollowDisconnected: 'Orca session stream disconnected',
+      hostStaleBanner: 'Typwriter host code on disk is newer than the running Orca worker. Reload Typwriter in Plugins or restart Orca.',
+      hostStaleDismiss: 'Dismiss'
+    }
+  };
+
+  function tr(key, vars) {
+    var dict = SHIM_COPY[shimLocale()] || SHIM_COPY.en;
+    var s = (dict && dict[key]) || SHIM_COPY.en[key] || key;
+    if (vars) {
+      for (var k in vars) {
+        if (Object.prototype.hasOwnProperty.call(vars, k)) {
+          s = s.replace('{' + k + '}', String(vars[k]));
+        }
+      }
+    }
+    return s;
+  }
+
+  // 宿主发给这个页面的会话令牌（宿主在页面里注入 window.__TYPWRITER_TOKEN__）：JSON POST 接口
+  // 都要求它出现在请求头里，否则一律 401；GET 流（SSE、文件）靠宿主种的 HttpOnly cookie。
+  // 旧宿主既不注入也不校验：没有令牌就不带这个头，行为不变。
+  function authHeaders() {
+    var token = window.__TYPWRITER_TOKEN__;
+    return typeof token === 'string' && token ? { 'x-typwriter-token': token } : {};
+  }
+  function jsonHeaders() {
+    return Object.assign({ 'content-type': 'application/json' }, authHeaders());
+  }
 
   // 诊断上报：把页面里的关键失败/阶段写到宿主日志（桌面端没有 DevTools，
   // 这是唯一能看到 app 侧到底卡在哪一步的通道）。
@@ -23,7 +295,7 @@
     try {
       fetch(RPC, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders(),
         credentials: 'same-origin',
         body: JSON.stringify({ fn: fn, args: args || [], oneway: true })
       }).catch(function () {});
@@ -38,7 +310,7 @@
   function fetchOnce(fn, args, signal) {
     return fetch(RPC, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: jsonHeaders(),
       credentials: 'same-origin',
       body: JSON.stringify({ fn: fn, args: args }),
       signal: signal
@@ -95,10 +367,13 @@
     return attempt(1).then(function (r) {
       if (r && r.ok) return r.value;
       var message = (r && r.error) || 'Unknown error';
-      // 宿主没有这个通道 = 界面比宿主新（宿主代码要重启 DSH 或重新加载插件才换）。
+      // 宿主没有这个通道 = 界面比宿主新（宿主代码要重启 Orca 或重新加载插件才换）。
       // 调用方多半把这种错吞掉，用户只看到「点了没反应」，所以在这里说清楚。
       if (String(message).indexOf('未实现的通道') >= 0) {
-        pageNotice('这个功能需要更新后的宿主代码：请重启 DSH，或在「插件」页把 Typst 关掉再打开。');
+        pageNotice(tr('hostNeedsRestart'));
+      } else if (String(message) === 'unauthorized') {
+        // 宿主每次启动换一枚新令牌：宿主重启后还开着的旧页面，从这里起每个请求都是 401
+        throw new Error(tr('sessionExpired'));
       }
       // 裸错误文本：渲染端的 ipc() 会再剥一次 "Error invoking remote method" 前缀
       throw new Error(message);
@@ -172,42 +447,75 @@
     return function () {};
   }
 
-  // ================= 目录选择 =================
-  // DSH 的目录选择器有两个后端（ctx.directoryPicker 的能力区分）：
-  //   native —— /api/directoryPicker/pick：在宿主桌面上弹系统对话框
-  //   browse —— /api/directoryPicker/list + createDirectory：应用内浏览器
-  //
-  // 关键：桌面 profile 里装了 dsh-mobile / dsh-remote，connection 因此允许远程来源，
-  // directory-picker-auto 判定"可能有远程客户端"，会挂 browse 后端而不是 native。
-  // 之前只接 native（宿主 dialog:openFolder 在 browse 组合里只能返回 null），
-  // 所以"打开文件夹"仍然没有任何反应。这里自己实现应用内浏览器，两种后端都能用。
+  // ================= 目录 / 文件选择 =================
+  // 两个选择器按可用性接力：
+  //   1) 宿主的原生系统对话框（dialog:openFolder / dialog:pickFile）；
+  //   2) 应用内浏览器（browsePick）——只在原生对话框不可用时出场：没有桌面、远程会话、
+  //      对话框程序缺失，宿主对这两个通道直接报错。
+  // 用户在原生对话框里点「取消」得到的是 null：这是终局，绝不能再弹第二个选择器。
+  // 应用内浏览器的数据来自宿主的 fs-browse API（POST /typwriter/api/fs-browse/list|mkdir，
+  // 信封 { ok, value, error }）；「此电脑」用哨兵路径 __DRIVES__ 列出全部盘符。
   var pickSeq = 0;
   var pickActive = null;
+  var BROWSE_API = '/typwriter/api/fs-browse/';
+  var DRIVES = '__DRIVES__';
+  // 刚点目录行进了目录：紧跟其后、落在列表同一位置上的 dblclick 不是冲那一行来的
+  var DOUBLE_CLICK_MS = 350;
 
-  /** 调 DSH 平台 API：POST /api/<namespace>/<method>，client-request 信封 */
-  function platformCall(method, args) {
-    var rpcId = 'tw-pick-' + ++pickSeq;
-    return fetch('/api/' + method, {
+  /** fs-browse API：解析为信封里的 value；失败抛 Error（message 已经是给人看的一句话） */
+  function browseCall(endpoint, body) {
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 20000) : null;
+    var seq = ++pickSeq;
+    return fetch(BROWSE_API + endpoint, {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        type: 'client-request',
-        rpcId: rpcId,
-        method: method,
-        payload: { args: args || {} }
+      headers: jsonHeaders(),
+      signal: ctrl ? ctrl.signal : undefined,
+      body: JSON.stringify(body || {})
+    })
+      .then(function (res) {
+        return res.text().then(function (text) {
+          var env;
+          try {
+            env = JSON.parse(text);
+          } catch (e) {
+            throw new Error(tr('browseNonJson', { status: res.status }));
+          }
+          if (env && env.ok) return env.value;
+          var err = env && env.error;
+          throw new Error(typeof err === 'string' ? err : String((err && err.message) || tr('requestFailed')));
+        });
       })
-    }).then(function (res) {
-      return res.json();
-    }).then(function (env) {
-      var r = env && env.result;
-      if (r && r.ok) return r.value;
-      var err = new Error((r && r.error && r.error.message) || ('gateway error: ' + method));
-      err.api = true;
-      err.code = r && r.error && r.error.code;
-      err.details = r && r.error && r.error.details;
-      throw err;
-    });
+      .catch(function (e) {
+        var msg = e && e.name === 'AbortError' ? tr('requestTimeout') : String((e && e.message) || e);
+        dbg('fs-browse ' + endpoint + ' #' + seq + ' FAIL ' + msg.slice(0, 300));
+        throw new Error(msg);
+      })
+      .finally(function () {
+        if (timer) clearTimeout(timer);
+      });
+  }
+
+  /** pickFile 的类型过滤：平铺的 extensions，或 Electron 风格的 filters[{ extensions }]；结果是去点的小写扩展名 */
+  function pickExtensions(opts) {
+    var out = [];
+    function add(list) {
+      if (!list) return;
+      if (typeof list === 'string') list = list.split(/[,;\s]+/);
+      for (var i = 0; i < list.length; i++) {
+        var ext = String(list[i] || '').trim().replace(/^\*?\./, '').toLowerCase();
+        // 「*」等于不过滤：宿主按扩展名精确匹配，原样传过去反而一个文件都列不出来
+        if (!ext || ext === '*' || out.indexOf(ext) >= 0) continue;
+        out.push(ext);
+      }
+    }
+    add(opts && opts.extensions);
+    var filters = opts && opts.filters;
+    if (Array.isArray(filters)) {
+      for (var i = 0; i < filters.length; i++) add(filters[i] && filters[i].extensions);
+    }
+    return out;
   }
 
   function pickEl(tag, cls, text) {
@@ -226,7 +534,7 @@
     '.twpick-title{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.twpick-x{border:0;background:transparent;color:CanvasText;font:inherit;font-size:15px;line-height:1;padding:4px 6px;border-radius:6px;cursor:pointer;opacity:.7}',
     '.twpick-x:hover{opacity:1;background:color-mix(in srgb,CanvasText 10%,transparent)}',
-    '.twpick-bar{display:flex;gap:8px;padding:10px 14px;border-bottom:1px solid ButtonBorder}',
+    '.twpick-bar{display:flex;flex-wrap:wrap;gap:8px;padding:10px 14px;border-bottom:1px solid ButtonBorder}',
     '.twpick-input{flex:1;min-width:0;font:inherit;padding:6px 10px;border:1px solid ButtonBorder;border-radius:7px;background:Field;color:FieldText;outline:none}',
     '.twpick-input:focus{border-color:Highlight}',
     '.twpick-btn{font:inherit;padding:6px 12px;border:1px solid ButtonBorder;border-radius:7px;background:ButtonFace;color:ButtonText;cursor:pointer;white-space:nowrap}',
@@ -245,7 +553,11 @@
     '.twpick-row.hidden{opacity:.55}',
     '.twpick-empty,.twpick-loading{padding:20px 10px;color:GrayText;text-align:center}',
     '.twpick-foot{display:flex;align-items:center;gap:8px;padding:12px 14px;border-top:1px solid ButtonBorder}',
-    '.twpick-msg{flex:1;min-width:0;font-size:12px;color:GrayText;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
+    '.twpick-msg{flex:1;min-width:0;font-size:12px;color:GrayText;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.twpick-row .i{flex:0 0 auto;width:1.25em;text-align:center}',
+    '.twpick-row.drive{font-weight:600}',
+    '.twpick-row.sel{background:color-mix(in srgb,Highlight 22%,transparent);box-shadow:inset 0 0 0 1px Highlight}',
+    '.twpick-newrow{display:flex;gap:8px;padding:10px 14px 0}'
   ].join('');
 
   function ensurePickStyle() {
@@ -257,13 +569,19 @@
   }
 
   /**
-   * 应用内目录浏览器。解析为选中的绝对路径，取消为 null。
+   * 应用内浏览器。
+   * @param {'folder'|'file'} mode  folder：选中「当前所在的目录」；file：选中一个文件
    * @param {string} title
-   * @param {{path:string,home?:string,crumbs?:Array,entries?:Array,truncated?:boolean}} initial
+   * @param {{extensions?: Array<string>, filters?: Array<{extensions?: Array<string>}>}} [opts] file 模式的类型过滤
+   * @returns {Promise<string|null>} 选中的绝对路径；取消为 null
    */
-  function openBrowsePicker(title, initial) {
+  function openBrowsePicker(mode, title, opts) {
     if (pickActive) return pickActive.promise;
+    if (!document.body) return Promise.resolve(null);
     ensurePickStyle();
+
+    var fileMode = mode === 'file';
+    var extensions = fileMode ? pickExtensions(opts) : [];
 
     var resolveFn;
     var promise = new Promise(function (resolve) {
@@ -271,34 +589,58 @@
     });
 
     var marked = document.activeElement;
-    var state = { path: '', crumbs: [], entries: [], home: '' };
-    var loading = false;
+    var state = { path: '', home: '', crumbs: [], entries: [], truncated: false };
+    var valid = false; // state 是否来自一次成功的列表；失败时停在原来那个有效目录
+    var loadSeq = 0; // 过期响应直接丢弃（快速连点时后发先至）
+    var navigatedAt = 0; // 上一次「点目录行进入目录」的时刻
+    var sawDrives = false; // 面包屑里见过「此电脑」= 宿主能列出盘符
+    var selected = null; // file 模式：选中的文件
+    var selRow = null;
 
     var overlay = pickEl('div', 'twpick-backdrop');
     var panel = pickEl('div', 'twpick-panel');
     overlay.appendChild(panel);
 
     var head = pickEl('div', 'twpick-head');
-    head.appendChild(pickEl('span', 'twpick-title', title || '选择文件夹'));
+    head.appendChild(pickEl('span', 'twpick-title', title || (fileMode ? tr('chooseFile') : tr('chooseFolder'))));
     var closeX = pickEl('button', 'twpick-x', '✕');
     closeX.type = 'button';
-    closeX.title = '取消';
+    closeX.title = tr('cancel');
     head.appendChild(closeX);
     panel.appendChild(head);
 
     var bar = pickEl('div', 'twpick-bar');
-    var upBtn = pickEl('button', 'twpick-btn', '↑ 上一级');
+    var upBtn = pickEl('button', 'twpick-btn', tr('upOneLevel'));
     upBtn.type = 'button';
     var pathInput = pickEl('input', 'twpick-input');
     pathInput.type = 'text';
     pathInput.spellcheck = false;
-    pathInput.placeholder = '输入绝对路径，回车跳转';
-    var goBtn = pickEl('button', 'twpick-btn', '转到');
+    pathInput.placeholder = tr('pathPlaceholder');
+    var goBtn = pickEl('button', 'twpick-btn', tr('goBtn'));
     goBtn.type = 'button';
+    var newBtn = pickEl('button', 'twpick-btn', tr('newFolderBtn'));
+    newBtn.type = 'button';
     bar.appendChild(upBtn);
     bar.appendChild(pathInput);
     bar.appendChild(goBtn);
+    bar.appendChild(newBtn);
     panel.appendChild(bar);
+
+    // 「新建文件夹」的行内表单。不用 window.prompt：嵌入式浏览器里它会被拦掉，或者画到视口外
+    var newrow = pickEl('div', 'twpick-newrow');
+    newrow.style.display = 'none';
+    var newName = pickEl('input', 'twpick-input');
+    newName.type = 'text';
+    newName.placeholder = tr('newFolderPlaceholder');
+    newName.maxLength = 255;
+    var createBtn = pickEl('button', 'twpick-btn primary', tr('createBtn'));
+    createBtn.type = 'button';
+    var newCancel = pickEl('button', 'twpick-btn', tr('cancel'));
+    newCancel.type = 'button';
+    newrow.appendChild(newName);
+    newrow.appendChild(createBtn);
+    newrow.appendChild(newCancel);
+    panel.appendChild(newrow);
 
     var crumbs = pickEl('div', 'twpick-crumbs');
     panel.appendChild(crumbs);
@@ -308,9 +650,9 @@
 
     var foot = pickEl('div', 'twpick-foot');
     var msg = pickEl('span', 'twpick-msg', '');
-    var cancelBtn = pickEl('button', 'twpick-btn', '取消');
+    var cancelBtn = pickEl('button', 'twpick-btn', tr('cancel'));
     cancelBtn.type = 'button';
-    var okBtn = pickEl('button', 'twpick-btn primary', '选择此文件夹');
+    var okBtn = pickEl('button', 'twpick-btn primary', fileMode ? tr('selectThisFile') : tr('selectThisFolder'));
     okBtn.type = 'button';
     foot.appendChild(msg);
     foot.appendChild(cancelBtn);
@@ -320,6 +662,7 @@
     function finish(value) {
       if (!pickActive) return;
       pickActive = null;
+      loadSeq++; // 还在路上的列表响应不再有人接
       document.removeEventListener('keydown', onKey, true);
       try {
         overlay.remove();
@@ -337,96 +680,199 @@
     }
 
     function onKey(e) {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        finish(null);
-      }
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      // 「新建文件夹」的表单开着：Esc 只收起它，不关整个选择器
+      if (newrow.style.display !== 'none') hideNewRow();
+      else finish(null);
     }
 
     function setMsg(text) {
       msg.textContent = text || '';
+      msg.title = text || ''; // 页脚只显示一行，放不下的报错悬停可读
+    }
+
+    function atDrives() {
+      return state.path === DRIVES;
+    }
+
+    /** folder 模式要一个「成功列出的目录」，file 模式要一个选中的文件；「此电脑」本身不能选 */
+    function refreshOk() {
+      var inFolder = valid && Boolean(state.path) && !atDrives();
+      okBtn.disabled = fileMode ? !selected : !inFolder;
+      newBtn.disabled = !inFolder;
     }
 
     function renderCrumbs() {
       crumbs.textContent = '';
-      var rows = Array.isArray(state.crumbs) ? state.crumbs : [];
-      for (var i = 0; i < rows.length; i++) {
-        (function (row) {
-          var b = pickEl('button', 'twpick-crumb', row.name || row.path);
+      var trail = Array.isArray(state.crumbs) ? state.crumbs : [];
+      for (var i = 0; i < trail.length; i++) {
+        (function (crumb) {
+          var b = pickEl('button', 'twpick-crumb', crumb.name || crumb.path);
           b.type = 'button';
-          b.title = row.path;
+          b.title = crumb.path;
           b.addEventListener('click', function () {
-            go(row.path);
+            go(crumb.path);
           });
           crumbs.appendChild(b);
-        })(rows[i]);
+        })(trail[i]);
       }
+    }
+
+    function emptyText() {
+      if (!valid) return tr('emptyUnreadableDir');
+      if (atDrives()) return tr('emptyNoDrives');
+      return fileMode ? tr('emptyNoMatchFiles') : tr('emptyNoSubfolders');
     }
 
     function renderEntries() {
       list.textContent = '';
+      selRow = null;
       var entries = Array.isArray(state.entries) ? state.entries : [];
-      if (!entries.length && !loading) {
-        list.appendChild(pickEl('div', 'twpick-empty', '（这个目录下没有子文件夹）'));
+      if (!entries.length) {
+        list.appendChild(pickEl('div', 'twpick-empty', emptyText()));
         return;
       }
+      var drives = atDrives();
       for (var i = 0; i < entries.length; i++) {
         (function (entry) {
-          var row = pickEl('button', 'twpick-row' + (entry.hidden ? ' hidden' : ''));
+          var isFile = entry.kind === 'file';
+          var row = pickEl('button', 'twpick-row' + (entry.hidden ? ' hidden' : '') + (!isFile && drives ? ' drive' : ''));
           row.type = 'button';
           row.title = entry.path;
-          row.appendChild(document.createTextNode('📁'));
+          row.appendChild(pickEl('span', 'i', isFile ? '📄' : drives ? '💽' : '📁'));
           row.appendChild(pickEl('span', 'n', entry.name));
-          row.addEventListener('click', function () {
-            go(entry.path);
+          // 单击即进目录，也就是双击的第一下。第二下浏览器标成 detail=2：此时列表已经换成
+          // 新目录，同一位置上是别的行——那一下不能算（键盘触发的 click 没有 detail，照常）
+          row.addEventListener('click', function (e) {
+            if (e.detail > 1) return;
+            if (isFile) select(entry, row);
+            else {
+              navigatedAt = Date.now();
+              go(entry.path);
+            }
           });
+          if (isFile) {
+            row.addEventListener('dblclick', function (e) {
+              e.preventDefault();
+              if (Date.now() - navigatedAt < DOUBLE_CLICK_MS) return;
+              finish(entry.path);
+            });
+          }
           list.appendChild(row);
         })(entries[i]);
       }
     }
 
+    function select(entry, row) {
+      if (selRow === row) return;
+      if (selRow) selRow.classList.remove('sel');
+      selRow = row;
+      row.classList.add('sel');
+      selected = entry;
+      refreshOk();
+    }
+
     function showLoading() {
-      loading = true;
       list.textContent = '';
-      list.appendChild(pickEl('div', 'twpick-loading', '载入中…'));
+      list.appendChild(pickEl('div', 'twpick-loading', tr('loading')));
     }
 
     function go(path) {
+      if (!pickActive) return; // 选择器已经关了（比如建文件夹的路上被取消）：别再往一张撤掉的界面上画
       var target = String(path == null ? '' : path).trim();
+      var seq = ++loadSeq;
       showLoading();
       setMsg('');
-      platformCall('directoryPicker/list', target ? { path: target } : {}).then(
+      hideNewRow();
+      selected = null;
+      refreshOk();
+      var body = { mode: mode, extensions: extensions };
+      if (target) body.path = target;
+      browseCall('list', body).then(
         function (listing) {
-          loading = false;
+          if (seq !== loadSeq) return;
           state = {
             path: listing.path || target,
             home: listing.home || state.home,
-            crumbs: listing.crumbs || [],
-            entries: listing.entries || []
+            crumbs: Array.isArray(listing.crumbs) ? listing.crumbs : [],
+            entries: Array.isArray(listing.entries) ? listing.entries : [],
+            truncated: Boolean(listing.truncated)
           };
-          pathInput.value = state.path;
+          valid = true;
+          for (var i = 0; i < state.crumbs.length; i++) {
+            if (state.crumbs[i] && state.crumbs[i].path === DRIVES) sawDrives = true;
+          }
+          pathInput.value = atDrives() ? '' : state.path;
           renderCrumbs();
           renderEntries();
-          if (listing.truncated) setMsg('目录项过多，列表已截断');
+          refreshOk();
+          if (state.truncated) setMsg(tr('truncated'));
         },
         function (err) {
-          loading = false;
-          pathInput.value = state.path || target;
+          if (seq !== loadSeq) return;
+          // 输错路径：退回显示原来那个有效目录，「选择」仍指向它；一开始就失败则是空壳，靠输入框重试
+          pathInput.value = atDrives() ? '' : state.path || target;
           renderCrumbs();
           renderEntries();
-          setMsg((err && err.message) || '无法读取该目录');
+          refreshOk();
+          setMsg((err && err.message) || tr('cannotReadDir'));
         }
       );
     }
 
     function goUp() {
-      var rows = state.crumbs || [];
-      if (rows.length >= 2) return go(rows[rows.length - 2].path);
+      var trail = state.crumbs || [];
+      // 面包屑的倒数第二项就是父级（盘符根的上一级是「此电脑」）
+      if (trail.length >= 2) return go(trail[trail.length - 2].path);
+      if (atDrives()) return setMsg(tr('alreadyTopLevel'));
       var p = String(state.path || '');
       var cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-      if (cut > 0) return go(p.slice(0, cut));
-      setMsg('已经在顶层目录');
+      if (cut > 0) {
+        var parent = p.slice(0, cut);
+        // 「C:\」去掉分隔符只剩盘符：盘符根的上一级只能是「此电脑」
+        if (/^[A-Za-z]:$/.test(parent)) {
+          if (sawDrives) return go(DRIVES);
+          return setMsg(tr('alreadyTopLevel'));
+        }
+        return go(parent);
+      }
+      setMsg(tr('alreadyTopLevel'));
+    }
+
+    function hideNewRow() {
+      newrow.style.display = 'none';
+      newName.value = '';
+    }
+
+    function openNewRow() {
+      newName.value = '';
+      newrow.style.display = 'flex';
+      newName.focus();
+    }
+
+    function createFolder() {
+      if (createBtn.disabled) return; // 已经在创建：连按回车/双击「创建」只建一次
+      var name = newName.value.trim();
+      if (!name) {
+        setMsg(tr('enterFolderName'));
+        newName.focus();
+        return;
+      }
+      createBtn.disabled = true;
+      browseCall('mkdir', { parent: state.path, name: name }).then(
+        function (made) {
+          createBtn.disabled = false;
+          // 建好就直接进去：路径栏显示的就是这个新文件夹
+          go(made && made.path);
+        },
+        function (err) {
+          createBtn.disabled = false;
+          setMsg((err && err.message) || tr('cannotCreateFolder'));
+          newName.focus();
+        }
+      );
     }
 
     upBtn.addEventListener('click', goUp);
@@ -439,8 +885,19 @@
         go(pathInput.value);
       }
     });
+    newBtn.addEventListener('click', openNewRow);
+    createBtn.addEventListener('click', createFolder);
+    newCancel.addEventListener('click', hideNewRow);
+    newName.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        createFolder();
+      }
+    });
     okBtn.addEventListener('click', function () {
-      if (state.path) finish(state.path);
+      // 按钮的禁用状态就是全部规则（见 refreshOk）；这里只是不让程序化点击绕过去
+      if (okBtn.disabled) return;
+      finish(fileMode ? selected.path : state.path);
     });
     cancelBtn.addEventListener('click', function () {
       finish(null);
@@ -456,17 +913,11 @@
     pickActive = { promise: promise, finish: finish };
     document.body.appendChild(overlay);
 
-    if (initial && initial.path) {
-      state = {
-        path: initial.path,
-        home: initial.home || '',
-        crumbs: initial.crumbs || [],
-        entries: initial.entries || []
-      };
-      pathInput.value = state.path;
-      renderCrumbs();
-      renderEntries();
-    }
+    refreshOk();
+    // 起点交给宿主：它从「当前打开的论文目录」起步（与原生对话框的 defaultPath 一致），没有则取 home。
+    // 页面启动时记下的目录会过期——换文件夹不重载页面——所以不在这里自己传。
+    go('');
+
     setTimeout(function () {
       pathInput.focus();
       if (typeof pathInput.select === 'function') pathInput.select();
@@ -475,48 +926,38 @@
     return promise;
   }
 
-  /** 宿主兜底：native 后端时宿主 dialog:openFolder 会弹系统对话框 */
-  function hostOpenFolder() {
-    return invoke('dialog:openFolder').catch(function () {
-      return null;
-    });
+  /**
+   * 应用内选择器：folder 模式选目录，file 模式选文件（opts.extensions / opts.filters 限定类型）。
+   * 解析为绝对路径；取消或画不出界面为 null。已经有一个选择器开着时不再新开，返回那一个的结果。
+   */
+  function browsePick(mode, title, opts) {
+    var label = typeof title === 'string' && title.trim() ? title.trim() : '';
+    try {
+      return openBrowsePicker(mode, label, opts).catch(function (e) {
+        dbg('browsePick failed: ' + String((e && e.message) || e));
+        return null;
+      });
+    } catch (e) {
+      // 画不出界面（没有 body 等）：当作没选
+      dbg('browsePick threw: ' + String((e && e.message) || e));
+      return Promise.resolve(null);
+    }
   }
 
   /**
-   * 选目录：优先系统对话框（native 后端），组合里只有 browse 时用应用内浏览器。
-   * 解析为绝对路径；取消/不可用为 null。
+   * 选目录：先弹宿主的原生系统对话框；只有它报错（没有桌面 / 远程会话，原生对话框不可用）
+   * 才退到应用内浏览器。解析为绝对路径；取消、不可用为 null，永不 reject。
    */
   function chooseDirectory(title) {
-    var label = typeof title === 'string' && title.trim() ? title.trim() : '选择论文文件夹';
-    return platformCall('directoryPicker/pick', {}).then(
-      function (picked) {
-        // native 后端：系统对话框的结果就是终局；null 表示用户取消，不再弹第二个选择器
+    var label = typeof title === 'string' && title.trim() ? title.trim() : tr('choosePaperFolder');
+    return invoke('dialog:openFolder', { title: label })
+      .then(function (picked) {
+        // 原生对话框的结果就是终局：null 是用户点了取消，不再弹第二个选择器
         return typeof picked === 'string' && picked ? picked : null;
-      },
-      function (err) {
-        // 组合里是 browse 后端：pick 以 directory-picker/unavailable 拒绝
-        if (err && err.code === 'directory-picker/unavailable') return browseThenPick(label);
-        // 平台 API 有回答但 pick 走不通：再试 browse，仍不行才退回宿主
-        if (err && err.api) return browseThenPick(label);
-        // 没有平台 API（旧宿主/独立运行）：退回宿主自己的对话框
-        return hostOpenFolder();
-      }
-    );
-  }
-
-  /** browse 组合：先取一次根目录列表再开浏览器；列表也失败时给空壳让用户输路径 */
-  function browseThenPick(label) {
-    return platformCall('directoryPicker/list', {}).then(
-      function (listing) {
-        return openBrowsePicker(label, listing);
-      },
-      function (err) {
-        if (err && err.api) {
-          return openBrowsePicker(label, { path: '', home: '', crumbs: [], entries: [] });
-        }
-        return hostOpenFolder();
-      }
-    );
+      })
+      .catch(function () {
+        return browsePick('folder', label);
+      });
   }
 
   function showToast(text) {
@@ -540,11 +981,11 @@
 
   function showNewWindowUnavailable() {
     var messages = {
-      en: 'Opening a new Typwriter window is not supported in DSH. Use File → Open Folder instead.',
-      'zh-Hans': 'DSH 不支持打开新的写作台窗口。请使用「文件 → 打开文件夹」。',
-      'zh-Hant': 'DSH 不支援開啟新的寫作台視窗。請使用「檔案 → 開啟資料夾」。',
-      de: 'DSH unterstützt keine neuen Typwriter-Fenster. Verwenden Sie stattdessen „Datei → Ordner öffnen“.',
-      'pt-BR': 'O DSH não permite abrir uma nova janela do Typwriter. Use Arquivo → Abrir pasta.'
+      en: 'Opening a new Typwriter window is not supported in Orca. Use File → Open Folder instead.',
+      'zh-Hans': 'Orca 不支持打开新的写作台窗口。请使用「文件 → 打开文件夹」。',
+      'zh-Hant': 'Orca 不支援開啟新的寫作台視窗。請使用「檔案 → 開啟資料夾」。',
+      de: 'Orca unterstützt keine neuen Typwriter-Fenster. Verwenden Sie stattdessen „Datei → Ordner öffnen“.',
+      'pt-BR': 'O Orca não permite abrir uma nova janela do Typwriter. Use Arquivo → Abrir pasta.'
     };
     showToast(messages[document.documentElement.lang] || messages.en);
   }
@@ -564,27 +1005,34 @@
 
     // ---- 会话 / 设置 / 窗口 ----
     openFolder: function () {
-      // 开始页/文件菜单的"打开文件夹"：browse 组合走应用内浏览器，native 组合走系统对话框。
-      return chooseDirectory('选择论文文件夹');
+      // 开始页/文件菜单的「打开文件夹」：原生系统对话框，不可用时才是应用内浏览器
+      return chooseDirectory(tr('choosePaperFolder'));
     },
     pickFolder: function (title) {
-      return chooseDirectory(title || '选择文件夹');
+      return chooseDirectory(title || tr('chooseFolder'));
     },
-    pickFile: function (title) {
-      return invoke('dialog:pickFile', title).catch(function () {
-        return null;
-      });
+    // 参数既可以是标题字符串，也可以是 { title, filters, extensions }（比如定位可执行文件时）
+    pickFile: function (opts) {
+      var normalized = typeof opts === 'string' ? { title: opts } : opts || {};
+      return invoke('dialog:pickFile', normalized)
+        .then(function (picked) {
+          // 与目录一样：原生对话框返回 null 就是用户取消，不再弹第二个选择器
+          return typeof picked === 'string' && picked ? picked : null;
+        })
+        .catch(function () {
+          return browsePick('file', normalized.title, normalized);
+        });
     },
     // Typst 导出（PDF/PNG/SVG）先问「存到哪」：file 走原生保存对话框，folder 复用目录选择器。
     // Texpile 用 exportTargetAvailable() 判断这个函数在不在，所以必须一直有定义。
     pickExportTarget: function (req) {
       var kind = (req && req.kind) || 'file';
       if (kind === 'folder') {
-        return chooseDirectory((req && req.title) || '选择导出目录');
+        return chooseDirectory((req && req.title) || tr('chooseExportDir'));
       }
       return invoke('dialog:saveFile', {
         defaultPath: (req && req.defaultPath) || '',
-        title: (req && req.title) || '保存',
+        title: (req && req.title) || tr('saveTitle'),
         extension: (req && req.extension) || 'pdf'
       }).catch(function () {
         return null;
@@ -686,7 +1134,7 @@
           var writable = await handle.createWritable();
           await writable.write(data);
           await writable.close();
-          showToast('已保存：' + handle.name);
+          showToast(tr('savedToast', { path: handle.name }));
           return { saved: true, path: handle.name };
         }
       } catch (e) {
@@ -694,12 +1142,16 @@
         // 其余（自定义协议下 NotAllowed/SecurityError）走回落
       }
       try {
-        var res = await fetch('/typwriter/api/pdf-save?name=' + encodeURIComponent(name), { method: 'POST', body: data });
+        var res = await fetch('/typwriter/api/pdf-save?name=' + encodeURIComponent(name), {
+          method: 'POST',
+          headers: authHeaders(),
+          body: data
+        });
         var out = await res.json().catch(function () {
           return null;
         });
         if (out && out.saved) {
-          showToast('已保存到 ' + out.path);
+          showToast(tr('savedToast', { path: out.path }));
           return out;
         }
         return { saved: false, error: (out && out.error) || 'HTTP ' + res.status };
@@ -732,7 +1184,7 @@
     fsFormatLatex: function (path, text) {
       return invoke('fs:formatLatex', path, text);
     },
-    // 目录监视：外部改动（DSH Agent / 其他编辑器写文件）由宿主的 fs.watch 合并后下发
+    // 目录监视：外部改动（Orca Agent / 其他编辑器写文件）由宿主的 fs.watch 合并后下发
     onWorkspaceFsChanged: function (cb) {
       return on('workspace:fs-changed', function (changes) {
         if (typeof cb === 'function') cb(Array.isArray(changes) ? changes : []);
@@ -745,7 +1197,7 @@
     synctex: function () {
       return Promise.resolve({
         ok: false,
-        error: 'Typst 没有 SyncTeX 数据；请用右侧「预览」面板点击跳转（tinymist 提供）。'
+        error: tr('synctexUnavailable')
       });
     }
   };
@@ -1011,7 +1463,7 @@
     // Word 导出（L2Word）：体检 + skill 部署状态
     wordDoctor: function () {
       return invoke('wordExport:doctor').catch(function () {
-        return { ok: false, error: '通道不可用' };
+        return { ok: false, error: tr('channelUnavailable') };
       });
     },
     wordDeploySkill: function () {
@@ -1069,27 +1521,30 @@
     /* ignore */
   }
 
-  // ================= window.texpileSession：DSH 原生会话（同源 Gateway） =================
-  // DSH 本体的会话 API 就在同一个源上：POST /api/<endpoint>（client-request 信封）+
-  // WS /api/remote.mux（follow 流）。AGENT 面板由此直接说 DSH 原生协议——会话即工作区
-  // 原生会话（DSH 侧栏可见可管理），且免掉自起 `dsh --profile acp` 子进程的 9-16s 冷启动。
-  // 参数名规则（实测）：网关按 TS 方法签名的参数名校验——session/list 用 _request（下划线
-  // 前缀保留），create/prompt/follow/cancel 用 request；其余命名参数平铺在 args 里。
+  // ================= window.texpileSession：Orca 原生会话桥 =================
+  // AGENT 面板由此直接说 Orca 的原生会话协议——会话就是 Orca 工作区里的原生会话（Orca 侧栏
+  // 可见、可管理、可续聊），且免掉自起 ACP 子进程的冷启动。
+  // 请求：POST /typwriter/api/orca-session/<endpoint>，JSON 信封 { ok, value, error }；
+  // 事件流：GET /typwriter/api/orca-session/follow?sessionId=<id>（SSE，frame 事件）。
   window.texpileSession = (function () {
-    var rpcSeq = 0;
-    function call(endpoint, args) {
-      var rpcId = 'tw-' + (++rpcSeq);
-      var t0 = Date.now();
-      // 15s 上限：没有它，桌面端一旦请求挂住，画布的「发送」就永远转圈，界面无法自解释
+    var SESSION_API = '/typwriter/api/orca-session/';
+    // 上限：没有它，一旦请求挂住，画布的「发送」就永远转圈，界面无法自解释。
+    // prompt 例外给 45s：它要等 Orca 把整轮提示词排进会话。
+    var TIMEOUT_MS = { prompt: 45000 };
+    var DEFAULT_TIMEOUT_MS = 20000;
+
+    function sessionCall(endpoint, body) {
+      var limit = TIMEOUT_MS[endpoint] || DEFAULT_TIMEOUT_MS;
       var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 15000) : null;
+      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, limit) : null;
+      var t0 = Date.now();
       dbg('session ' + endpoint + ' ->');
-      return fetch('/api/' + endpoint, {
+      return fetch(SESSION_API + endpoint, {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'content-type': 'application/json' },
+        headers: jsonHeaders(),
         signal: ctrl ? ctrl.signal : undefined,
-        body: JSON.stringify({ type: 'client-request', rpcId: rpcId, method: endpoint, payload: { args: args || {} } })
+        body: JSON.stringify(body || {})
       })
         .then(function (r) {
           return r.text().then(function (t) { return { status: r.status, text: t }; });
@@ -1097,261 +1552,135 @@
         .then(function (x) {
           var env;
           try { env = JSON.parse(x.text); } catch (e) {
-            throw new Error('gateway ' + endpoint + ' 非 JSON 响应（HTTP ' + x.status + '）: ' + String(x.text).slice(0, 140));
+            throw new Error(tr('sessionNonJson', { ep: endpoint, status: x.status }));
           }
-          var res = env && env.result;
-          if (res && res.ok) {
+          if (env && env.ok) {
             dbg('session ' + endpoint + ' ok ' + (Date.now() - t0) + 'ms');
-            return res.value;
+            return env.value;
           }
-          throw new Error((res && res.error && res.error.message) || 'gateway error: ' + endpoint);
+          var err = env && env.error;
+          throw new Error(typeof err === 'string' ? err : String((err && err.message) || tr('sessionError', { ep: endpoint })));
         })
         .catch(function (e) {
           var msg = String((e && e.message) || e);
-          if (e && e.name === 'AbortError') msg = 'gateway 超时 15s: ' + endpoint;
+          if (e && e.name === 'AbortError') msg = tr('sessionTimeout', { sec: Math.round(limit / 1000), ep: endpoint });
           dbg('session ' + endpoint + ' FAIL ' + (Date.now() - t0) + 'ms ' + msg.slice(0, 300));
           throw new Error(msg);
         })
         .finally(function () { if (timer) clearTimeout(timer); });
     }
 
-    // ---- WS mux：一条 /api/remote.mux 承载任意多条逻辑流（follow/control）----
-    var ws = null;
-    var wsReady = null;
-    var streams = Object.create(null); // streamId -> { onFrame, onDone, onError }
-    // mux 地址：web 下用页面自身 host；桌面端页面是 dsh-app://app，location.host 是 'app'，
-    // ws://app/... 永远连不上（DNS 失败/超时），AGENT 会话 follow 就卡死。
-    // 外壳（同源父窗口）在 __DSH_TRANSPORT__.streamBaseUrl 里给了它真正拥有的 Host origin，
-    // 用它拼 ws://127.0.0.1:<port>/api/remote.mux（鉴权 cookie 由 Electron 会话带去）。
-    function muxUrl() {
-      var base = null;
-      try {
-        var t = (window.parent && window.parent !== window ? window.parent.__DSH_TRANSPORT__ : null) || globalThis.__DSH_TRANSPORT__;
-        if (t && typeof t.streamBaseUrl === 'string' && t.streamBaseUrl) base = t.streamBaseUrl;
-      } catch (e) {
-        /* 跨源父窗口：读不到就按同源处理 */
-      }
-      var u = new URL('/api/remote.mux', base || location.href);
-      u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
-      return u.href;
-    }
-    function ensureWs() {
-      if (ws && ws.readyState <= 1) return wsReady;
-      wsReady = new Promise(function (resolve, reject) {
-        var url = muxUrl();
-        dbg('mux connect ' + url);
-        var sock;
+    /**
+     * 事件流。连接打开（或首帧到达）时解析为 cancel()，之后用 cancel() 关流。
+     * 流在关掉之前出错：调 handlers.onError，并同样解析为一个空的 cancel()——调用方的 await 不悬空、不 reject。
+     */
+    function follow(sessionId, handlers) {
+      handlers = handlers || {};
+      return new Promise(function (resolve) {
+        var es;
         try {
-          sock = new WebSocket(url);
+          es = new EventSource(SESSION_API + 'follow?sessionId=' + encodeURIComponent(sessionId), {
+            withCredentials: true
+          });
         } catch (e) {
-          dbg('mux construct FAIL ' + String((e && e.message) || e));
-          reject(new Error('WS mux 地址无效: ' + url));
+          var err = new Error(tr('sessionFollowConnectFail', { msg: String((e && e.message) || e) }));
+          dbg('session follow FAIL ' + err.message.slice(0, 300));
+          if (handlers.onError) handlers.onError(err);
+          resolve(function () {});
           return;
         }
-        var settled = false;
-        var timer = setTimeout(function () {
-          if (settled) return;
-          settled = true;
-          ws = null; wsReady = null;
-          dbg('mux timeout 12s ' + url);
-          try { sock.close(); } catch (e) {}
-          reject(new Error('WS /api/remote.mux 连接超时（12s）: ' + url));
-        }, 12000);
-        sock.onopen = function () { settled = true; clearTimeout(timer); dbg('mux open ' + url); resolve(sock); };
-        sock.onerror = function () {
+        var settled = false; // 已经把 cancel() 交给调用方
+        var closed = false; // 干净收场：是我们自己关的
+        function cancel() {
+          closed = true;
+          es.close();
+        }
+        function fail(message) {
+          if (closed) return;
+          // 不留给浏览器自动重连：新流会从头重放 snapshot，面板里就是成倍的历史
+          closed = true;
+          es.close();
+          var err = new Error(message);
+          dbg('session follow FAIL ' + message);
           if (!settled) {
             settled = true;
-            clearTimeout(timer);
-            dbg('mux fail ' + url);
-            reject(new Error('WS /api/remote.mux 连接失败: ' + url));
+            resolve(function () {});
           }
+          if (handlers.onError) handlers.onError(err);
+        }
+        es.addEventListener('open', function () {
+          if (settled) return;
+          settled = true;
+          dbg('session follow open');
+          resolve(cancel);
+        });
+        es.addEventListener('frame', function (ev) {
+          var frame;
+          try { frame = JSON.parse(ev.data); } catch (e) {
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            resolve(cancel);
+          }
+          if (!handlers.onFrame) return;
+          try {
+            handlers.onFrame(frame);
+          } catch (e) {
+            console.error('[typwriter] session onFrame failed', e);
+          }
+        });
+        es.onerror = function () {
+          // readyState 2（CLOSED）= 连接被拒（会话不存在、宿主没起来），浏览器不会再重试
+          fail(es.readyState === 2 ? tr('sessionFollowClosed') : tr('sessionFollowDisconnected'));
         };
-        sock.onclose = function () {
-          clearTimeout(timer);
-          dbg('mux close ' + url);
-          ws = null; wsReady = null;
-          var ids = Object.keys(streams);
-          var orphans = ids.map(function (id) { return streams[id]; });
-          streams = Object.create(null);
-          for (var i = 0; i < orphans.length; i++) orphans[i] && orphans[i].onError && orphans[i].onError(new Error('WS 已断开'));
-        };
-        sock.onmessage = function (ev) {
-          var msg;
-          try { msg = JSON.parse(ev.data); } catch (e) { return; }
-          var s = streams[msg.streamId];
-          if (!s) return;
-          if (msg.type === 'item') s.onFrame && s.onFrame(msg.value);
-          else if (msg.type === 'error') { s.onError && s.onError(new Error(msg.error && msg.error.message || 'stream error')); delete streams[msg.streamId]; }
-          else if (msg.type === 'end') { s.onDone && s.onDone(); delete streams[msg.streamId]; }
-        };
-        ws = sock;
-      });
-      return wsReady;
-    }
-    var streamSeq = 0;
-    function openStream(endpoint, args, handlers) {
-      var id = 'tws-' + (++streamSeq);
-      streams[id] = handlers;
-      return ensureWs().then(function (sock) {
-        sock.send(JSON.stringify({ type: 'open', streamId: id, endpoint: endpoint, payload: { args: args || {} } }));
-        return function cancel() {
-          try { sock.send(JSON.stringify({ type: 'cancel', streamId: id })); } catch (e) { /* ignore */ }
-          delete streams[id];
-        };
-      }, function (e) {
-        delete streams[id];
-        throw e;
-      });
-    }
-
-    // 目录 -> DSH Workspace：先 workspace/create（幂等），再用 workspaceId 建会话。
-    // 只传 cwd 的会话"拥有目录"但不属于任何 Workspace，DSH 侧栏永远看不到（孤儿会话）。
-    var workspaceIds = Object.create(null);
-    function workspaceFor(cwd) {
-      var key = String(cwd).toLowerCase();
-      if (workspaceIds[key]) return Promise.resolve(workspaceIds[key]);
-      return call('workspace/create', { request: { path: cwd } }).then(function (v) {
-        var w = v && v.workspace;
-        if (!w || !w.workspaceId) throw new Error('workspace/create 未返回 workspaceId');
-        workspaceIds[key] = w.workspaceId;
-        return w.workspaceId;
       });
     }
 
     return {
-      available: function () { return true; },
-      // 会话生命周期：绑定到"指定目录对应的 DSH Workspace"；不传 sessionId 则服务端新建。
-      // workspace/create 失败（目录不可用等）时回退旧的 cwd 方式，至少会话还能用。
+      available: function () {
+        return true;
+      },
+      // 会话生命周期：不传 sessionId 则由 Orca 新建
       create: function (opts) {
-        var cwd = opts && opts.cwd;
-        var sid = opts && opts.sessionId;
-        if (!cwd) return call('session/create', { request: { sessionId: sid } });
-        return workspaceFor(cwd)
-          .then(function (workspaceId) {
-            return call('session/create', { request: { workspaceId: workspaceId, sessionId: sid } });
-          })
-          .catch(function (e) {
-            dbg('session workspace/create FAIL -> cwd fallback: ' + String((e && e.message) || e).slice(0, 200));
-            return call('session/create', { request: { cwd: cwd, sessionId: sid } });
-          });
+        return sessionCall('create', { cwd: opts && opts.cwd, sessionId: opts && opts.sessionId });
       },
       prompt: function (sessionId, text, requestId) {
-        return call('session/prompt', {
-          request: {
-            requestId: requestId || 'tw-req-' + (++rpcSeq),
-            sessionId: sessionId,
-            mode: 'queue',
-            content: [{ type: 'text', text: text }]
-          }
+        return sessionCall('prompt', {
+          sessionId: sessionId,
+          text: text,
+          requestId: requestId || 'tw-req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
         });
       },
       cancel: function (sessionId) {
-        return call('session/cancel', { request: { sessionId: sessionId } });
+        return sessionCall('cancel', { sessionId: sessionId });
       },
       list: function () {
-        return call('session/list', { _request: {} }).then(function (v) { return (v && v.items) || []; });
+        return sessionCall('list', {}).then(function (v) {
+          return (v && v.items) || [];
+        });
       },
       page: function (sessionId, maxMessages) {
-        return call('session/page', {
-          request: { address: { kind: 'session', sessionId: sessionId }, maxMessages: maxMessages || 200 }
-        });
+        return sessionCall('page', { sessionId: sessionId, maxMessages: maxMessages || 200 });
       },
       modelCatalog: function () {
-        // 无参端点：descriptor 校验零参数，传 _request 反而报 args 不匹配
-        return call('session/modelCatalog', {});
+        return sessionCall('modelCatalog', {});
       },
       selectModel: function (sessionId, selection) {
-        return call('session/selectModel', { request: Object.assign({ sessionId: sessionId }, selection || {}) });
+        return sessionCall('selectModel', Object.assign({ sessionId: sessionId }, selection || {}));
       },
-      // 事件流：初始 snapshot（含历史 records）+ 增量 event / assistant-stream 帧
-      // 事件流：优先 WS mux（实时流）；桌面端 dsh-app 源连不上 loopback WS（鉴权 cookie 不随
-      // 跨站 WS 发送，实测 403），2.5s 内没连上就退回 HTTP 轮询 session/page。
-      // 轮询没有逐 token 增量，但会送出持久事件，包括结束本轮的 turn/end。
-      follow: function (sessionId, handlers) {
-        var cancelled = false;
-        var timer = null;
-        function page() {
-          return call('session/page', {
-            request: { address: { kind: 'session', sessionId: sessionId }, maxMessages: 200 }
-          });
-        }
-        function flatten(rec) {
-          return rec && rec.event ? rec.event : rec;
-        }
-        function pollMode() {
-          var lastSeq = -1;
-          var seen = Object.create(null);
-          function emit(ev) {
-            if (!ev || typeof ev !== 'object') return;
-            if (typeof ev.seq === 'number') {
-              if (ev.seq <= lastSeq) return;
-              lastSeq = ev.seq;
-            } else {
-              var key = JSON.stringify(ev).slice(0, 200);
-              if (seen[key]) return;
-              seen[key] = 1;
-            }
-            handlers.onFrame && handlers.onFrame({ type: 'event', event: ev });
-          }
-          function tick() {
-            if (cancelled) return;
-            page().then(function (v) {
-              if (cancelled) return;
-              var recs = (v && v.records) || [];
-              for (var i = 0; i < recs.length; i++) emit(flatten(recs[i]));
-            }).catch(function (e) {
-              if (!cancelled && handlers.onError) handlers.onError(new Error('跟随会话失败: ' + ((e && e.message) || e)));
-            }).finally(function () {
-              if (!cancelled) timer = setTimeout(tick, 900);
-            });
-          }
-          return page().then(function (v) {
-            if (cancelled) return function () {};
-            var recs = (v && v.records) || [];
-            var events = recs.map(flatten);
-            for (var i = 0; i < events.length; i++) {
-              if (events[i] && typeof events[i].seq === 'number' && events[i].seq > lastSeq) lastSeq = events[i].seq;
-            }
-            handlers.onFrame && handlers.onFrame({ type: 'snapshot', records: events });
-            timer = setTimeout(tick, 900);
-            return function cancel() {
-              cancelled = true;
-              if (timer) clearTimeout(timer);
-            };
-          }, function (e) {
-            if (handlers.onError) handlers.onError(new Error('打开会话失败: ' + ((e && e.message) || e)));
-            return function () {};
-          });
-        }
-        var mux = openStream('session/follow', {
-          request: { address: { kind: 'session', sessionId: sessionId }, assistantStream: true }
-        }, handlers);
-        var settled = false;
-        return new Promise(function (resolve) {
-          mux.then(function (cancelMux) {
-            if (settled) {
-              try { cancelMux(); } catch (e) {}
-              return;
-            }
-            settled = true;
-            resolve(cancelMux);
-          }, function () {
-            if (settled) return;
-            settled = true;
-            resolve(pollMode());
-          });
-          setTimeout(function () {
-            if (settled) return;
-            settled = true;
-            try { mux.then(function (c) { try { c(); } catch (e) {} }, function () {}); } catch (e) {}
-            resolve(pollMode());
-          }, 2500);
-        });
-      }
+      follow: follow
     };
   })();
 
-  // 宿主过期提示条：磁盘上的宿主代码已经更新，DSH 里跑的还是旧的（宿主代码只在加载插件时读一次）。
+  on('orca:locale-changed', function (ev) {
+    if (ev && ev.locale) {
+      window.__TYPWRITER_LOCALE__ = ev.locale;
+      if (document && document.documentElement) document.documentElement.lang = ev.locale;
+    }
+  });
+
+  // 宿主过期提示条：磁盘上的宿主代码已经更新，Orca 里跑的还是旧的（宿主代码只在加载插件时读一次）。
   // 这时界面是新的、宿主是旧的，新入口点了会报「未实现的通道」——所以把原因和办法直接摆在最上面。
   (function hostStaleNotice() {
     var boot = window.__TEXPILE_BOOTSTRAP__;
@@ -1367,12 +1696,10 @@
         'box-shadow:0 2px 10px rgba(0,0,0,.28)';
       var text = document.createElement('span');
       text.style.cssText = 'flex:1 1 auto;min-width:0';
-      text.textContent =
-        '写作台的宿主代码已更新，但 DSH 还在运行旧版本，新功能暂时不可用。' +
-        '请在 DSH 的「插件」页把 Typst 写作台关掉再打开，或重启 DSH。';
+      text.textContent = tr('hostStaleBanner');
       var close = document.createElement('button');
       close.type = 'button';
-      close.textContent = '知道了';
+      close.textContent = tr('hostStaleDismiss');
       close.style.cssText =
         'flex:0 0 auto;cursor:pointer;border:1px solid rgba(255,255,255,.75);background:transparent;' +
         'color:#fff;border-radius:6px;padding:2px 12px;font:inherit';

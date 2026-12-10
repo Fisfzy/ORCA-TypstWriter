@@ -5,7 +5,56 @@
 import { isUtf8 } from 'node:buffer';
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
-import { dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+
+/**
+ * Resolve a path canonically even when the target leaf does not exist yet
+ * (walks up to the deepest existing ancestor, applies `realpath`, then rejoins).
+ */
+async function canonicalizePath(targetPath) {
+  let cur = resolve(String(targetPath || ''));
+  const trailing = [];
+  while (true) {
+    try {
+      const real = await realpath(cur);
+      return trailing.length ? join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return null;
+      trailing.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isWithinBase(realRoot, canonicalTarget) {
+  const r = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  const t = process.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget;
+  const rel = relative(r, t);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * Enforce workspace boundary for fs:* operations using `realpath`.
+ * Throws EACCES when `allowedRoots` is empty or `targetPath` escapes every root.
+ */
+export async function assertInsideRoots(targetPath, allowedRoots) {
+  const roots = (Array.isArray(allowedRoots) ? allowedRoots : []).filter((r) => typeof r === 'string' && r.trim());
+  if (!roots.length || !targetPath || !String(targetPath).trim()) {
+    throw Object.assign(new Error('EACCES: path outside allowed workspace roots'), { code: 'EACCES' });
+  }
+  const canonicalTarget = await canonicalizePath(targetPath);
+  if (!canonicalTarget) {
+    throw Object.assign(new Error(`EACCES: unresolvable path ${targetPath}`), { code: 'EACCES' });
+  }
+  for (const root of roots) {
+    const realRoot = await realpath(resolve(root)).catch(() => null);
+    if (realRoot && isWithinBase(realRoot, canonicalTarget)) {
+      return canonicalTarget;
+    }
+  }
+  throw Object.assign(new Error(`EACCES: path outside allowed workspace roots (${targetPath})`), { code: 'EACCES' });
+}
 
 // scanTexFiles 不传 exts 时的默认集合
 const DEFAULT_EXTS = [
@@ -253,4 +302,73 @@ export async function fsSearch(root, q, regex, caseSensitive) {
 /** fsFormatLatex：不实现 LaTeX 格式化，原样返回，避免编辑器报错 */
 export async function fsFormatLatex(_path, text) {
   return { formatted: String(text ?? '') };
+}
+
+/**
+ * Create workspace-confined wrappers for all `fs:*` RPC handlers.
+ * @param {() => string[]} getAllowedRoots
+ */
+export function createScopedFsOps(getAllowedRoots) {
+  const check = (targetPath) => assertInsideRoots(targetPath, getAllowedRoots());
+  return {
+    async fsScan(root, exts) {
+      const safe = await check(root);
+      return fsScan(safe, exts);
+    },
+    async fsTree(root) {
+      const safe = await check(root);
+      return fsTree(safe);
+    },
+    async fsTreeScan(root, exts) {
+      const safe = await check(root);
+      return fsTreeScan(safe, exts);
+    },
+    async fsRead(targetPath) {
+      const safe = await check(targetPath);
+      return fsRead(safe);
+    },
+    async fsWrite(targetPath, content) {
+      const safe = await check(targetPath);
+      return fsWrite(safe, content);
+    },
+    async fsWriteBinary(targetPath, bytes) {
+      const safe = await check(targetPath);
+      return fsWriteBinary(safe, bytes);
+    },
+    async fsStat(targetPath) {
+      const safe = await check(targetPath);
+      return fsStat(safe);
+    },
+    async fsProbe(targetPath) {
+      const safe = await check(targetPath);
+      return fsProbe(safe);
+    },
+    async fsOp(body = {}) {
+      const action = body.action;
+      if (action === 'create' || action === 'delete') {
+        const safe = await check(body.path);
+        return fsOp({ ...body, path: safe });
+      }
+      if (action === 'rename' || action === 'copy') {
+        const safeFrom = await check(body.from);
+        const safeTo = await check(body.to);
+        return fsOp({ ...body, from: safeFrom, to: safeTo });
+      }
+      return fsOp(body);
+    },
+    async fsTrash(body = {}) {
+      const safe = await check(body.path);
+      return fsTrash({ ...body, path: safe });
+    },
+    fsPurgeUndo,
+    async fsSearch(root, q, regex, caseSensitive) {
+      const safe = await check(root);
+      return fsSearch(safe, q, regex, caseSensitive);
+    },
+    async fsRealRelative(root, rel) {
+      const safe = await check(root);
+      return fsRealRelative(safe, rel);
+    },
+    fsFormatLatex
+  };
 }

@@ -46,12 +46,11 @@ test('starts loopback server, reports status, and shuts down cleanly', async () 
     assert.ok(status.workbenchUrl?.startsWith('http://127.0.0.1:'));
     assert.equal(status.toolchain.l2wordBundled, true);
 
-    // Verify the loopback server actually serves /health
+    // Verify the loopback server actually serves /health (without leaking token/internals)
     const res = await fetch(`http://127.0.0.1:${status.port}/health`);
     assert.equal(res.status, 200);
-    const body = (await res.json()) as { ok: boolean; port: number };
+    const body = (await res.json()) as { ok: boolean };
     assert.equal(body.ok, true);
-    assert.equal(body.port, status.port);
     assert.deepEqual(worker.refusals, []);
   } finally {
     await worker.deactivate();

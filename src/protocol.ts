@@ -8,6 +8,21 @@ export type ToolchainItem = {
   version: string | null
 }
 
+/** An Orca workspace (folder or worktree) that Typwriter can be bound to in one click. */
+export type OrcaWorkspaceInfo = {
+  id: string
+  name: string
+  path: string
+  kind: string
+}
+
+/** The model the active Orca agent session runs on; `null` while nothing is selected. */
+export type ActiveAgentInfo = {
+  provider: string | null
+  model: string | null
+  reasoningEffort: string | null
+}
+
 export type TypwriterStatus = {
   running: boolean
   port: number
@@ -24,6 +39,13 @@ export type TypwriterStatus = {
     typst: ToolchainItem
     l2wordBundled: boolean
   }
+  /** Optional: a worker that predates them simply never sends them. */
+  orcaWorkspaces?: OrcaWorkspaceInfo[]
+  activeAgent?: ActiveAgentInfo
+  /** Whether the optional ~/.agents/skills/l2word-typst global skill is installed. */
+  wordSkillInstalled?: boolean
+  /** Current normalized locale tracked by the worker/host. */
+  locale?: string
 }
 
 export type OpenWorkbenchResult = {
@@ -70,22 +92,28 @@ export type WordDoctorResult = {
 
 export type DeploySkillResult = {
   ok: boolean
+  action?: 'install' | 'remove'
+  removed?: boolean
   path?: string
   message?: string
   error?: string
+  status?: TypwriterStatus
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    'typwriter.status': { output: TypwriterStatus }
+    'typwriter.status': { input?: { locale?: string }; output: TypwriterStatus }
+    'typwriter.setLocale': { input: { locale: string }; output: { ok: boolean; locale: string } }
     'typwriter.openWorkbench': { input?: { root?: string }; output: OpenWorkbenchResult }
     'typwriter.syncWorkspace': { output: TypwriterStatus }
+    'typwriter.bindFolder': { input: { path: string }; output: TypwriterStatus }
     'typwriter.pickFolder': { output: { picked: string | null; status: TypwriterStatus } }
     'typwriter.compile': { input?: { file?: string }; output: { compile: CompileResult; status: TypwriterStatus } }
     'typwriter.outline': { input?: { file?: string }; output: OutlineResult }
     'typwriter.installToolchain': { output: { ok: boolean; error?: string; status: TypwriterStatus } }
     'typwriter.wordDoctor': { output: WordDoctorResult }
     'typwriter.deployWordSkill': { output: DeploySkillResult }
+    'typwriter.removeWordSkill': { output: DeploySkillResult }
   }
   interface PluginPanelEvents {
     'typwriter.state': TypwriterStatus

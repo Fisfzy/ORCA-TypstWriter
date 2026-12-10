@@ -8,14 +8,64 @@
 // 装好）→ 解包 → 落到 <插件>/bin/，并把进度和结果用 SSE 广播给面板（契约见 app.d.ts 的
 // TinymistInstallStep / TinymistInstallResult）。
 import { spawn, spawnSync } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-/** 与随包测试过的那两份对齐（bin/ 里的 tinymist v0.15.12 / typst 0.15.1） */
-const TINYMIST_VERSION = '0.15.12';
-const TYPST_VERSION = '0.15.1';
+/** 与随包测试过的那两份对齐（tinymist v0.15.12 / typst 0.15.1） */
+export const TINYMIST_VERSION = '0.15.12';
+export const TYPST_VERSION = '0.15.1';
+
+/** Pinned official GitHub Release SHA-256 checksums for every supported platform/arch. */
+export const PINNED_SHA256 = Object.freeze({
+	'tinymist-x86_64-pc-windows-msvc.zip': '7dfa68a764363bf825871c7d0ea302b6590a33b5b3ae43585e34d04296e987b1',
+	'tinymist-aarch64-pc-windows-msvc.zip': 'c97b019b99be096000352975fff5ac5e7d6c58c31b63af3712091768f9dec455',
+	'tinymist-x86_64-unknown-linux-gnu.tar.gz': '95f98715f2bc3ecff528124dd691db074c15de1fe0ed2dfa8be43dda6dbbb967',
+	'tinymist-aarch64-unknown-linux-gnu.tar.gz': 'd75cabad569b8fc7d24fa326a36ce0c2e3a287c5a4f66204c1fc302185225678',
+	'tinymist-aarch64-apple-darwin.tar.gz': '5f77362580b0bfc8a31b47718dfe3f426ce854d59f04030ade398f1926167b06',
+	'tinymist-x86_64-apple-darwin.tar.gz': '557a9febd4320b190970ca37b8536e3789c853dcf4b435828c355b3fdb967e9d',
+	'typst-x86_64-pc-windows-msvc.zip': '19ce3551153c2fe7ee9fa2f95208310c8f4d3209fedb699e0333faf8913f6736',
+	'typst-aarch64-pc-windows-msvc.zip': '4ab28e1b71ec3184d38d580ab797f499b6770d952b6b19167be5cea5c2662e14',
+	'typst-x86_64-unknown-linux-musl.tar.xz': 'a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c',
+	'typst-aarch64-unknown-linux-musl.tar.xz': '5aa8d74a3d906e60ea12a66ac2f37f8eef1b14cbad7182a745e393a10c23dcee',
+	'typst-aarch64-apple-darwin.tar.xz': '48f62ed034aa3a7978309579ac6ca00045e2ef0da73114e8af27cfd8e74dc05a',
+	'typst-x86_64-apple-darwin.tar.xz': '7f9fdd9584866245de9a79e0add8f9236fae6f40a8a45e2c4771ccc14db4e0fa'
+});
+
+export async function sha256File(filePath) {
+	return new Promise((resolve, reject) => {
+		const hash = createHash('sha256');
+		const s = createReadStream(filePath);
+		s.on('data', (chunk) => hash.update(chunk));
+		s.on('end', () => resolve(hash.digest('hex')));
+		s.on('error', reject);
+	});
+}
+
+/**
+ * Verify a downloaded archive against its pinned SHA-256 digest before extraction.
+ * Deletes the downloaded file immediately if no digest is pinned or verification fails.
+ */
+export async function verifyArchiveSha256(filePath, assetName, checksums = PINNED_SHA256) {
+	const expected = checksums?.[assetName];
+	if (!expected || !/^[a-f0-9]{64}$/i.test(expected)) {
+		await rm(filePath, { force: true }).catch(() => {});
+		throw Object.assign(new Error(`Missing pinned SHA-256 digest for ${assetName}`), { reason: 'checksum' });
+	}
+	const actual = await sha256File(filePath);
+	const expectedBuf = Buffer.from(expected.toLowerCase(), 'hex');
+	const actualBuf = Buffer.from(actual.toLowerCase(), 'hex');
+	if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
+		await rm(filePath, { force: true }).catch(() => {});
+		throw Object.assign(
+			new Error(`SHA-256 verification failed for ${assetName}: expected ${expected}, got ${actual}`),
+			{ reason: 'checksum' }
+		);
+	}
+	return actual;
+}
 
 const TINYMIST_REPO = 'Myriad-Dreamin/tinymist';
 const TYPST_REPO = 'typst/typst';
@@ -377,8 +427,10 @@ export class TinymistInstaller {
 
 		step({ phase: 'verify', received: archiveBytes, total: archiveBytes });
 		if (asset.size && archiveBytes !== asset.size) {
+			await rm(archive, { force: true }).catch(() => {});
 			throw Object.assign(new Error(`大小不符：期望 ${asset.size}，实际 ${archiveBytes}`), { reason: 'checksum' });
 		}
+		await verifyArchiveSha256(archive, asset.name);
 
 		step({ phase: 'extract', received: archiveBytes, total: archiveBytes });
 		const dir = join(work, `x-${exeName}`);

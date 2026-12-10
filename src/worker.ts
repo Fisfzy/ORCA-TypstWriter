@@ -5,9 +5,10 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
-import type { CompileResult, TypwriterStatus } from './protocol';
+import type { ActiveAgentInfo, CompileResult, OrcaWorkspaceInfo, TypwriterStatus } from './protocol';
 import { OrcaTypwriterHostServer, listTypFiles } from './orca/host-server.js';
 import { openInOrcaTab } from './orca/open-tab.js';
+import { normalizeOrcaLocale, workerStrings } from './orca/locale.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(HERE, '..');
@@ -24,8 +25,18 @@ let currentOrcaWorkspace: { id: string | null; name: string | null; path: string
   name: null,
   path: null
 };
+let cachedOrcaWorkspaces: OrcaWorkspaceInfo[] = [];
 let isCompiling = false;
 let lastCompile: CompileResult | null = null;
+let sessionTabAuthenticated = false;
+
+function systemLocale(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().locale || 'en';
+  } catch {
+    return 'en';
+  }
+}
 
 async function readSetting<T>(orca: OrcaWorkerApi, key: string, fallback: T): Promise<T> {
   try {
@@ -42,12 +53,24 @@ async function resolveFocusedOrcaWorkspace(orca: OrcaWorkerApi): Promise<{
   path: string | null;
 }> {
   try {
-    const ctx = await orca.host.call('workspace.readContext');
+    const [ctx, list] = await Promise.all([
+      orca.host.call('workspace.readContext').catch(() => null),
+      orca.host.call('workspace.list').catch(() => null)
+    ]);
+    if (Array.isArray(list?.workspaces)) {
+      cachedOrcaWorkspaces = list.workspaces
+        .filter((w) => typeof w?.path === 'string' && w.path.trim().length > 0)
+        .map((w) => ({
+          id: String(w.id),
+          name: String(w.name || w.path),
+          path: String(w.path),
+          kind: String(w.kind || 'folder')
+        }));
+    }
     if (!ctx?.workspaceId) {
       currentOrcaWorkspace = { id: null, name: ctx?.displayName ?? null, path: null };
       return currentOrcaWorkspace;
     }
-    const list = await orca.host.call('workspace.list');
     const hit = list?.workspaces?.find((w) => w.id === ctx.workspaceId);
     currentOrcaWorkspace = {
       id: ctx.workspaceId,
@@ -79,19 +102,45 @@ async function updateStatusBar(
   }
 }
 
+async function resolveActiveAgent(host: OrcaTypwriterHostServer): Promise<ActiveAgentInfo> {
+  try {
+    const settings = (await host.store.getSettings()) || {};
+    const saved = settings.orcaAgentSelection;
+    if (saved && typeof saved === 'object' && saved.provider) {
+      return {
+        provider: String(saved.provider),
+        model: saved.model ? String(saved.model) : null,
+        reasoningEffort: saved.reasoningEffort ? String(saved.reasoningEffort) : null
+      };
+    }
+    if (process.env.TYPWRITER_SKIP_AGENT_PROBE === '1') {
+      return { provider: null, model: null, reasoningEffort: null };
+    }
+    const sel = await host.orcaSession.getCurrentSelection();
+    return {
+      provider: sel?.provider ?? null,
+      model: sel?.model ?? null,
+      reasoningEffort: sel?.reasoningEffort ?? null
+    };
+  } catch {
+    return { provider: null, model: null, reasoningEffort: null };
+  }
+}
+
 async function buildStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): Promise<TypwriterStatus> {
   const endpoint = host.endpointInfo();
   const activeRoot = await host.store.getActiveRoot();
-  const [typFiles, mainFile, toolchain] = await Promise.all([
+  const [typFiles, mainFile, toolchain, activeAgent] = await Promise.all([
     activeRoot ? listTypFiles(activeRoot, 50) : Promise.resolve([]),
     activeRoot ? host.detectMainTypFile(activeRoot) : Promise.resolve(null),
-    host.probeToolchain()
+    host.probeToolchain(),
+    resolveActiveAgent(host)
   ]);
 
   return {
     running: endpoint.running,
     port: endpoint.port,
-    workbenchUrl: endpoint.workbenchUrl,
+    workbenchUrl: endpoint.running ? host.authenticatedWorkbenchUrl(activeRoot) : null,
     activeRoot,
     orcaWorkspacePath: currentOrcaWorkspace.path,
     orcaWorkspaceName: currentOrcaWorkspace.name,
@@ -99,7 +148,11 @@ async function buildStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): 
     typFiles,
     compiling: isCompiling,
     lastCompile,
-    toolchain
+    toolchain,
+    orcaWorkspaces: cachedOrcaWorkspaces,
+    activeAgent,
+    wordSkillInstalled: host.isWordSkillDeployed(),
+    locale: normalizeOrcaLocale(host.orcaLocale)
   };
 }
 
@@ -121,16 +174,17 @@ async function ensureServerStarted(orca: OrcaWorkerApi, host: OrcaTypwriterHostS
   const info = await host.start();
   // Allow short-lived test/check processes to exit cleanly even if deactivate is not awaited
   host.server?.unref?.();
+  const s = workerStrings(host.orcaLocale);
   await updateStatusBar(orca, {
-    text: 'Typwriter',
+    text: s.statusReady,
     tone: 'accent',
-    tooltip: info.workbenchUrl ? `Typwriter ready at ${info.workbenchUrl}` : 'Open Typwriter Workbench'
+    tooltip: info.workbenchUrl ? s.readyTooltip(info.workbenchUrl) : s.openTooltip
   });
   return info;
 }
 
 async function openWorkbench(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer, rootOverride?: string) {
-  const info = await ensureServerStarted(orca, host);
+  await ensureServerStarted(orca, host);
   let targetRoot = rootOverride || (await host.store.getActiveRoot());
   if (!targetRoot) {
     const ws = await resolveFocusedOrcaWorkspace(orca);
@@ -142,17 +196,18 @@ async function openWorkbench(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer,
     await host.setActiveRoot(rootOverride);
   }
 
-  const base = info.workbenchUrl;
-  const openUrl =
-    base && targetRoot
-      ? `${info.baseUrl}/typwriter/?root=${encodeURIComponent(targetRoot)}#/workspace`
-      : base;
+  const openUrl = host.authenticatedWorkbenchUrl(targetRoot);
 
   if (!openUrl) {
     return toJson({ ok: false, reused: false, url: null, pageId: null, error: 'Typwriter loopback server did not start' });
   }
 
-  const tabResult = await openInOrcaTab(openUrl, { forceNavigate: Boolean(rootOverride) });
+  const tabResult = await openInOrcaTab(openUrl, {
+    forceNavigate: Boolean(rootOverride) || !sessionTabAuthenticated
+  });
+  if (tabResult.ok) {
+    sessionTabAuthenticated = true;
+  }
   await pushStatus(orca, host);
   return toJson({
     ok: Boolean(tabResult.ok),
@@ -165,16 +220,18 @@ async function openWorkbench(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer,
 
 async function runCompile(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer, file?: string) {
   isCompiling = true;
-  await updateStatusBar(orca, { text: 'Typwriter: Compiling…', tone: 'warning' });
+  const s = workerStrings(host.orcaLocale);
+  await updateStatusBar(orca, { text: s.statusCompiling, tone: 'warning' });
   await pushStatus(orca, host);
   try {
     const result = (await host.compile(null, file ?? null)) as CompileResult;
     lastCompile = result;
+    isCompiling = false;
     await updateStatusBar(orca, {
-      text: result.ok ? 'Typwriter' : 'Typwriter: Error',
+      text: result.ok ? s.statusReady : s.statusError,
       tone: result.ok ? 'success' : 'danger',
       tooltip: result.ok
-        ? `Compiled ${result.main ?? 'paper'} in ${result.ms ?? 0}ms`
+        ? s.compiledTooltip(result.main ?? 'paper', result.ms ?? 0)
         : result.detail || result.error || 'Compilation failed'
     });
     const status = await pushStatus(orca, host);
@@ -193,6 +250,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     pluginRoot: PLUGIN_ROOT,
     preferredPort,
     extraBinDirs: customBinDir ? [customBinDir] : [],
+    orcaLocale: systemLocale(),
     onLog: (msg: string) => orca.log(msg)
   });
   activeHost = host;
@@ -218,9 +276,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   // ---- Panel RPC handlers ----
-  orca.panels.handle('typwriter.status', async () => {
+  orca.panels.handle('typwriter.status', async (input) => {
+    if (input?.locale && typeof input.locale === 'string') {
+      host.setOrcaLocale(input.locale);
+    }
     await resolveFocusedOrcaWorkspace(orca);
     return toJson(await buildStatus(orca, host));
+  });
+
+  orca.panels.handle('typwriter.setLocale', async (input) => {
+    if (input?.locale) {
+      host.setOrcaLocale(input.locale);
+      const s = workerStrings(host.orcaLocale);
+      const info = host.endpointInfo();
+      await updateStatusBar(orca, {
+        text: s.statusReady,
+        tone: info.running ? 'accent' : 'neutral',
+        tooltip: info.workbenchUrl ? s.readyTooltip(info.workbenchUrl) : s.openTooltip
+      });
+    }
+    return toJson({ ok: true, locale: normalizeOrcaLocale(host.orcaLocale) });
   });
 
   orca.panels.handle('typwriter.openWorkbench', async (input) => {
@@ -232,6 +307,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (ws.path) {
       await host.setActiveRoot(ws.path);
     }
+    return toJson(await pushStatus(orca, host));
+  });
+
+  orca.panels.handle('typwriter.bindFolder', async (input) => {
+    if (!input?.path || typeof input.path !== 'string') {
+      throw new Error('Folder path is required');
+    }
+    await host.setActiveRoot(input.path);
     return toJson(await pushStatus(orca, host));
   });
 
@@ -250,11 +333,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   });
 
   orca.panels.handle('typwriter.installToolchain', async () => {
-    await updateStatusBar(orca, { text: 'Typwriter: Installing…', tone: 'warning' });
+    const s = workerStrings(host.orcaLocale);
+    await updateStatusBar(orca, { text: s.statusInstalling, tone: 'warning' });
     try {
       const res = await host.installToolchain();
       await updateStatusBar(orca, {
-        text: res?.ok ? 'Typwriter' : 'Typwriter: Install Failed',
+        text: res?.ok ? s.statusReady : s.statusInstallFailed,
         tone: res?.ok ? 'success' : 'danger'
       });
       const status = await pushStatus(orca, host);
@@ -272,35 +356,58 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('typwriter.deployWordSkill', async () => {
     try {
       const res = await host.deployWordSkillToOrca();
+      const status = await pushStatus(orca, host);
       return toJson({
         ok: true,
+        action: 'install' as const,
         ...(res?.path ? { path: res.path } : {}),
-        message: res?.message || 'Deployed l2word-typst skill to ~/.agents/skills'
+        message: res?.message || 'Installed l2word-typst skill to ~/.agents/skills/l2word-typst',
+        status
       });
     } catch (err) {
-      return toJson({ ok: false, error: String((err as Error)?.message || err) });
+      return toJson({ ok: false, action: 'install' as const, error: String((err as Error)?.message || err) });
+    }
+  });
+
+  orca.panels.handle('typwriter.removeWordSkill', async () => {
+    try {
+      const res = await host.removeWordSkillFromOrca();
+      const status = await pushStatus(orca, host);
+      return toJson({
+        ok: true,
+        action: 'remove' as const,
+        removed: Boolean(res?.removed),
+        ...(res?.path ? { path: res.path } : {}),
+        message: res?.message || 'Removed ~/.agents/skills/l2word-typst',
+        status
+      });
+    } catch (err) {
+      return toJson({ ok: false, action: 'remove' as const, error: String((err as Error)?.message || err) });
     }
   });
 
   // ---- Command palette & status bar commands ----
   orca.commands.register('typwriter.open', async () => {
+    const s = workerStrings(host.orcaLocale);
     const res = await openWorkbench(orca, host);
-    if (res.ok) return `Opened Typwriter at ${res.url}`;
-    return res.url ? `Typwriter server running at ${res.url} (${res.error ?? 'open manually'})` : (res.error ?? 'Failed');
+    if (res.ok && res.url) return s.openOk(res.url);
+    return res.url ? s.openFallback(res.url, res.error ?? 'open manually') : (res.error ?? 'Failed');
   });
 
   orca.commands.register('typwriter.compile', async () => {
+    const s = workerStrings(host.orcaLocale);
     const { compile } = await runCompile(orca, host);
-    if (compile.ok) return `Compiled ${compile.main} -> ${compile.rel} (${compile.ms}ms)`;
-    return `Compile failed: ${compile.detail || compile.error || 'unknown error'}`;
+    if (compile.ok) return s.compileOk(compile.main ?? 'paper', compile.rel ?? 'PDF', compile.ms ?? 0);
+    return s.compileFail(compile.detail || compile.error || 'unknown error');
   });
 
   orca.commands.register('typwriter.syncWorkspace', async () => {
+    const s = workerStrings(host.orcaLocale);
     const ws = await resolveFocusedOrcaWorkspace(orca);
-    if (!ws.path) return 'No active Orca workspace to bind.';
+    if (!ws.path) return s.noWorkspace;
     await host.setActiveRoot(ws.path);
     await pushStatus(orca, host);
-    return `Bound Typwriter to ${ws.path}`;
+    return s.boundWorkspace(ws.path);
   });
 
   // ---- Orca workspace & settings events ----

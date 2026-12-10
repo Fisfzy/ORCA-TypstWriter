@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, orcaBinDir, orcaDataHome } from '../host/state.js';
 import { TypstProjectCompiler } from '../host/typst-compile.js';
 import { findOnPath, findTinymist, isProgram, toolEnv } from '../host/programs.js';
+import * as wordexport from '../host/wordexport.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = process.env.TYPWRITER_PLUGIN_ROOT || resolve(HERE, '..', '..');
@@ -198,6 +199,22 @@ const TOOLS = [
       },
       required: ['file_path']
     }
+  },
+  {
+    name: 'typwriter_word_doctor',
+    description: 'Inspect local Word / MathType / pandoc / python / pywin32 readiness for L2Word MathType (.docx) export.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'typwriter_word_guide',
+    description: 'Return the bundled L2Word Typst-to-Word (native Equation.DSMT4 MathType, zero-OMML) conversion workflow and script paths without modifying global skill directories.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
   }
 ];
 
@@ -267,6 +284,24 @@ async function handleToolCall(name, args = {}) {
     const target = isAbsolute(args.file_path) ? args.file_path : join(root, args.file_path);
     const text = await readFile(target, 'utf8');
     return { file: target, ...parseTypstOutline(text) };
+  }
+
+  if (name === 'typwriter_word_doctor') {
+    return wordexport.doctor();
+  }
+
+  if (name === 'typwriter_word_guide') {
+    const vendorDir = join(PLUGIN_ROOT, 'vendor', 'L2Word');
+    const skillMd = await readFile(join(vendorDir, 'SKILL.md'), 'utf8').catch(() => '');
+    return {
+      ok: existsSync(join(vendorDir, 'scripts', 'run.py')),
+      vendor_dir: vendorDir,
+      scripts_dir: join(vendorDir, 'scripts'),
+      doctor_cmd: `python "${join(vendorDir, 'scripts', 'doctor.py')}" --json`,
+      pandoc_cmd: 'pandoc -f typst -t latex "<paper.typ>" -o build/paper.tex',
+      pipeline_cmd: `python "${join(vendorDir, 'scripts', 'run.py')}" build/paper.tex -o "<paper.docx>" --auto-style --build-dir build`,
+      rules_excerpt: skillMd.slice(0, 6000)
+    };
   }
 
   throw new Error(`Unknown tool: ${name}`);

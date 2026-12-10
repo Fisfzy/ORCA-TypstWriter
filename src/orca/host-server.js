@@ -1,6 +1,11 @@
 // Orca Loopback HTTP Host Server for Typwriter.
-// Wraps the shared Typwriter backend (app/ + shim.js + RPC + SSE + LSP + PreviewPageServer + L2Word)
-// on 127.0.0.1 with zero Cordis dependencies so Orca's embedded browser tab can run the full workbench.
+// Hardened for Issue #1:
+//   - Per-session random 256-bit bearer token (`X-Typwriter-Token` / `Authorization: Bearer` / HttpOnly SameSite=Strict cookie)
+//   - Strict `Host: 127.0.0.1:<port>` + same-origin `Origin` / `Sec-Fetch-Site` enforcement
+//   - Required `Content-Type: application/json` on JSON POST APIs
+//   - realpath workspace boundary confinement via orca-rpc + fsops
+//   - Fast teardown tracking all SSE ping timers & open keep-alive sockets
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -10,7 +15,8 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:pa
 import { fileURLToPath } from 'node:url';
 
 import { Store, orcaBinDir, orcaDataHome } from '../host/state.js';
-import { createDispatch, setOriginHint } from '../host/rpc.js';
+import { assertInsideRoots } from '../host/fsops.js';
+import { setOriginHint } from '../host/rpc.js';
 import { preparedPreviewHtml } from '../host/previewPage.js';
 import { Terminals } from '../host/term.js';
 import { LspHost } from '../host/lsp.js';
@@ -26,9 +32,17 @@ import { TypstProjectCompiler } from '../host/typst-compile.js';
 import { TinymistInstaller } from '../host/tinymist.js';
 import * as wordexport from '../host/wordexport.js';
 
+import { browseList, browseMkdir } from './fs-browse.js';
+import { normalizeOrcaLocale, workerStrings } from './locale.js';
+import { runOrcaJson } from './orca-cli.js';
+import * as orcaEnv from './orca-env.js';
+import { createOrcaDispatch } from './orca-rpc.js';
+import { OrcaSessionManager } from './orca-session.js';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(HERE, '..', '..');
 const BASE = '/typwriter';
+const SESSION_COOKIE = 'typwriter_session';
 
 function sanitizePdfName(raw) {
   const base = String(raw || '')
@@ -41,7 +55,7 @@ function sanitizePdfName(raw) {
   return /\.pdf$/i.test(name) ? name : `${name}.pdf`;
 }
 
-/** Prepend candidate binary directories to process PATH so upstream host modules discover binaries cleanly. */
+/** Prepend candidate binary directories to process PATH without touching case-folded `Path`. */
 function augmentProcessPath(dirs) {
   const existing = (process.env.PATH || process.env.Path || '').split(delimiter).filter(Boolean);
   const seen = new Set(existing.map((d) => d.toLowerCase()));
@@ -73,6 +87,55 @@ function probeVersion(exe) {
       }
     });
   });
+}
+
+function parseCookies(header) {
+  const out = Object.create(null);
+  const raw = String(header || '');
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function tokensEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function lockedHtmlPage(locale) {
+  const s = workerStrings(locale);
+  return `<!doctype html>
+<html lang="${escapeHtml(normalizeOrcaLocale(locale))}">
+<head><meta charset="utf-8"><title>${escapeHtml(s.lockedTitle)}</title>
+<style>body{font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#111318;color:#e5e7eb}
+main{max-width:460px;padding:28px;border:1px solid #2a2f3a;border-radius:12px;background:#181b22;box-shadow:0 12px 40px rgba(0,0,0,.4)}
+h1{margin:0 0 10px;font-size:18px}p{margin:0;color:#9ca3af}</style></head>
+<body><main><h1>${escapeHtml(s.lockedTitle)}</h1><p>${escapeHtml(s.lockedBody)}</p></main></body></html>`;
+}
+
+/** Inject session token + Orca locale + bootstrap into Typwriter index.html safely. */
+function injectOrcaIndex(html, { bootstrap, base, token, locale }) {
+  const safeJson = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
+  const injected = `<script>window.__TYPWRITER_TOKEN__=${safeJson(token)};window.__TYPWRITER_LOCALE__=${safeJson(locale)};</script>`;
+  const withBoot = injectIndex(html, { bootstrap, base });
+  const at = withBoot.indexOf('<script');
+  if (at < 0) return withBoot.replace('</head>', `${injected}</head>`);
+  return withBoot.slice(0, at) + injected + withBoot.slice(at);
 }
 
 export async function listTypFiles(root, max = 80) {
@@ -141,6 +204,8 @@ export class OrcaTypwriterHostServer {
     binDir = orcaBinDir(),
     preferredPort = 24780,
     extraBinDirs = [],
+    locale = process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || 'en',
+    cli = { runOrcaJson },
     onLog = null
   } = {}) {
     this.pluginRoot = pluginRoot;
@@ -148,12 +213,13 @@ export class OrcaTypwriterHostServer {
     this.binDir = binDir;
     this.preferredPort = preferredPort;
     this.extraBinDirs = extraBinDirs;
+    this.orcaLocale = locale;
     this.onLog = onLog;
 
+    this.authToken = randomBytes(32).toString('hex');
     this.appDir = join(pluginRoot, 'app');
     this.shimFile = join(pluginRoot, 'src', 'browser', 'shim.js');
 
-    // Also probe sibling/existing user installs read-only so users with tinymist/typst already installed work immediately
     const fallbackBinDirs = [
       ...extraBinDirs,
       binDir,
@@ -166,6 +232,7 @@ export class OrcaTypwriterHostServer {
     this.store = new Store(dataRoot);
     this.logger = createLogger(dataRoot);
     this.clients = new Set();
+    this.pingTimers = new Set();
     this.pendingFrames = [];
     this.claimedRoots = new Set();
 
@@ -207,15 +274,15 @@ export class OrcaTypwriterHostServer {
       forget: () => {}
     });
 
+    this.orcaSession = new OrcaSessionManager({ store: this.store, logger: this.logger, cli });
+
     const clearPendingLsp = () => {
       for (let i = this.pendingFrames.length - 1; i >= 0; i--) {
         if (this.pendingFrames[i].startsWith('event: typst:lsp:')) this.pendingFrames.splice(i, 1);
       }
     };
 
-    const pickDirectory = async () => openFolderDialog({ defaultPath: (await this.store.getActiveRoot()) || '', logger: this.logger });
-
-    this.dispatch = createDispatch({
+    this.dispatch = createOrcaDispatch({
       store: this.store,
       terminals: this.terminals,
       lsp: this.lsp,
@@ -224,15 +291,30 @@ export class OrcaTypwriterHostServer {
       binDir,
       clearPendingLsp,
       previewServer: this.previewServer,
-      pickDirectory,
       logger: this.logger,
       watcher: this.watcher,
-      emit: this.emit
+      emit: this.emit,
+      allowedRoots: () => this.#allowedRoots(),
+      orcaSession: this.orcaSession,
+      orcaEnv,
+      getLocale: () => this.orcaLocale
     });
 
     this.server = null;
     this.port = 0;
     this.starting = null;
+  }
+
+  setOrcaLocale(bcp47) {
+    if (typeof bcp47 === 'string' && bcp47.trim()) {
+      const prevMapped = normalizeOrcaLocale(this.orcaLocale);
+      this.orcaLocale = bcp47.trim();
+      const nextMapped = normalizeOrcaLocale(this.orcaLocale);
+      if (nextMapped !== prevMapped) {
+        this.emit('orca:locale-changed', { locale: nextMapped });
+        this.store.setSettings({ uiLocaleOverride: false }).catch(() => {});
+      }
+    }
   }
 
   applyCustomBinDirs(dirs) {
@@ -245,6 +327,64 @@ export class OrcaTypwriterHostServer {
     if (active) roots.push(active);
     for (const r of this.claimedRoots) roots.push(r);
     return roots;
+  }
+
+  #expectedHost() {
+    return `127.0.0.1:${this.port}`;
+  }
+
+  #expectedOrigin() {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  #checkOriginAndHost(req) {
+    const host = String(req.headers.host || '').trim().toLowerCase();
+    if (!this.port || host !== this.#expectedHost().toLowerCase()) {
+      return { ok: false, status: 403, error: 'Invalid Host header' };
+    }
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (fetchSite === 'cross-site') {
+      return { ok: false, status: 403, error: 'Cross-site request blocked' };
+    }
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      if (String(origin).trim() !== this.#expectedOrigin()) {
+        return { ok: false, status: 403, error: 'Cross-origin request blocked' };
+      }
+    }
+    return { ok: true };
+  }
+
+  #headerToken(req) {
+    const custom = req.headers['x-typwriter-token'];
+    if (typeof custom === 'string' && custom.trim()) return custom.trim();
+    const auth = req.headers.authorization;
+    if (typeof auth === 'string') {
+      const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+      if (m) return m[1].trim();
+    }
+    return '';
+  }
+
+  #hasHeaderToken(req) {
+    return tokensEqual(this.#headerToken(req), this.authToken);
+  }
+
+  #hasCookieOrQueryToken(req, url) {
+    if (this.#hasHeaderToken(req)) return true;
+    const qTok = url?.searchParams?.get('token') || '';
+    if (tokensEqual(qTok, this.authToken)) return true;
+    const cookies = parseCookies(req.headers.cookie);
+    return tokensEqual(cookies[SESSION_COOKIE] || '', this.authToken);
+  }
+
+  #requireJsonContentType(req, res) {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+      return false;
+    }
+    return true;
   }
 
   #readBody(req, limit = 64 * 1024 * 1024) {
@@ -266,16 +406,17 @@ export class OrcaTypwriterHostServer {
   }
 
   async #handle(req, res) {
-    const url = new URL(req.url || '/', `http://127.0.0.1:${this.port || 80}`);
+    const guard = this.#checkOriginAndHost(req);
+    if (!guard.ok) {
+      return sendJson(res, guard.status, { ok: false, error: guard.error });
+    }
+
+    const url = new URL(req.url || '/', this.#expectedOrigin());
     const p = url.pathname;
 
+    // Minimal health check (no sensitive metadata)
     if (p === '/health' || p === `${BASE}/health`) {
-      return sendJson(res, 200, {
-        ok: true,
-        port: this.port,
-        activeRoot: await this.store.getActiveRoot(),
-        clients: this.clients.size
-      });
+      return sendJson(res, 200, { ok: true });
     }
 
     if (p === '/') {
@@ -284,28 +425,107 @@ export class OrcaTypwriterHostServer {
       return res.end();
     }
 
-    if (p === `${BASE}/preview-page`) {
+    // ---- Authenticated JSON POST APIs (strict header token + application/json) ----
+    if (p === `${BASE}/api/rpc` && req.method === 'POST') {
+      if (!this.#hasHeaderToken(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      if (!this.#requireJsonContentType(req, res)) return;
+      let body;
       try {
-        const html = await preparedPreviewHtml({
-          host: url.searchParams.get('host') ?? '',
-          background: url.searchParams.get('bg') ?? '#ffffff',
-          foreground: url.searchParams.get('fg') ?? '#000000',
-          scrollbarThumb: url.searchParams.get('thumb') ?? '#888888',
-          scrollbarRadius: url.searchParams.get('radius') ?? '6',
-          dark: url.searchParams.get('dark') === '1'
-        });
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-        return res.end(html);
+        body = JSON.parse(await this.#readBody(req));
       } catch (e) {
-        return sendJson(res, 502, { error: String(e?.message || e) });
+        return sendJson(res, 400, { ok: false, error: `bad request: ${e?.message || e}` });
+      }
+      const { fn, args = [], oneway } = body || {};
+      try {
+        setOriginHint(req.headers.origin || this.#expectedOrigin());
+        if (fn === 'workspace:claim' && typeof args[0] === 'string' && args[0].trim()) {
+          this.claimedRoots.add(args[0]);
+        }
+        const value = await this.dispatch.call(fn, args);
+        if ((fn === 'dialog:openFolder' || fn === 'dialog:pickFolder') && typeof value === 'string' && value.trim()) {
+          this.claimedRoots.add(value);
+        } else if (fn === 'dialog:pickFile' && typeof value === 'string' && value.trim()) {
+          this.claimedRoots.add(dirname(value));
+        }
+        if (oneway) {
+          res.writeHead(204).end();
+          return;
+        }
+        return sendJson(res, 200, { ok: true, value: value ?? null });
+      } catch (e) {
+        if (!String(fn).startsWith('fs:') && !String(fn).startsWith('agent:')) {
+          this.logger.write(`[rpc] ${fn} failed: ${String(e?.message || e)}`);
+        }
+        return sendJson(res, 200, { ok: false, error: String(e?.message || e) });
       }
     }
 
-    if (p === `${BASE}/api/file`) {
-      return serveFileBytes(req, res, { allowedRoots: () => this.#allowedRoots() });
+    if (p === `${BASE}/api/fs-browse/list` && req.method === 'POST') {
+      if (!this.#hasHeaderToken(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      if (!this.#requireJsonContentType(req, res)) return;
+      try {
+        const body = JSON.parse((await this.#readBody(req)) || '{}');
+        const value = await browseList({
+          path: body.path || '',
+          mode: body.mode === 'file' ? 'file' : 'folder',
+          extensions: body.extensions || [],
+          fallbackRoot: (await this.store.getActiveRoot()) || ''
+        });
+        return sendJson(res, 200, { ok: true, value });
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: String(e?.message || e) });
+      }
+    }
+
+    if (p === `${BASE}/api/fs-browse/mkdir` && req.method === 'POST') {
+      if (!this.#hasHeaderToken(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      if (!this.#requireJsonContentType(req, res)) return;
+      try {
+        const body = JSON.parse((await this.#readBody(req)) || '{}');
+        const value = await browseMkdir({ parent: body.parent, name: body.name });
+        return sendJson(res, 200, { ok: true, value });
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: String(e?.message || e) });
+      }
+    }
+
+    if (p.startsWith(`${BASE}/api/orca-session/`)) {
+      const action = p.slice(`${BASE}/api/orca-session/`.length);
+      if (action === 'follow' && req.method === 'GET') {
+        if (!this.#hasCookieOrQueryToken(req, url)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+        const sessionId = url.searchParams.get('sessionId') || '';
+        if (!sessionId) return sendJson(res, 400, { ok: false, error: 'missing sessionId' });
+        return this.orcaSession.follow(sessionId, req, res);
+      }
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      }
+      if (!this.#hasHeaderToken(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      if (!this.#requireJsonContentType(req, res)) return;
+      let body;
+      try {
+        body = JSON.parse((await this.#readBody(req)) || '{}');
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: `bad request: ${e?.message || e}` });
+      }
+      try {
+        let value;
+        if (action === 'list') value = await this.orcaSession.listSessions();
+        else if (action === 'create') value = await this.orcaSession.createSession(body);
+        else if (action === 'prompt') value = await this.orcaSession.prompt(body);
+        else if (action === 'cancel') value = await this.orcaSession.cancel(body);
+        else if (action === 'page') value = await this.orcaSession.page(body);
+        else if (action === 'modelCatalog') value = await this.orcaSession.modelCatalog();
+        else if (action === 'selectModel') value = await this.orcaSession.selectModel(body);
+        else return sendJson(res, 404, { ok: false, error: `unknown session action: ${action}` });
+        return sendJson(res, 200, { ok: true, value });
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: String(e?.message || e) });
+      }
     }
 
     if (p === `${BASE}/api/pdf-save` && req.method === 'POST') {
+      if (!this.#hasHeaderToken(req)) return sendJson(res, 401, { saved: false, error: 'unauthorized' });
       const raw = await new Promise((resolveFn, reject) => {
         const chunks = [];
         let size = 0;
@@ -337,7 +557,38 @@ export class OrcaTypwriterHostServer {
       return sendJson(res, 200, { saved: true, path: target });
     }
 
+    // ---- Authenticated GET streams & files ----
+    if (p === `${BASE}/preview-page`) {
+      if (!this.#hasCookieOrQueryToken(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
+      try {
+        const html = await preparedPreviewHtml({
+          host: url.searchParams.get('host') ?? '',
+          background: url.searchParams.get('bg') ?? '#ffffff',
+          foreground: url.searchParams.get('fg') ?? '#000000',
+          scrollbarThumb: url.searchParams.get('thumb') ?? '#888888',
+          scrollbarRadius: url.searchParams.get('radius') ?? '6',
+          dark: url.searchParams.get('dark') === '1'
+        });
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+        return res.end(html);
+      } catch (e) {
+        return sendJson(res, 502, { error: String(e?.message || e) });
+      }
+    }
+
+    if (p === `${BASE}/api/file`) {
+      if (!this.#hasCookieOrQueryToken(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
+      const rawPath = url.searchParams.get('path') || '';
+      try {
+        await assertInsideRoots(rawPath, this.#allowedRoots());
+      } catch {
+        return sendJson(res, 403, { error: 'path outside the open workspace' });
+      }
+      return serveFileBytes(req, res, { allowedRoots: () => this.#allowedRoots() });
+    }
+
     if (p === `${BASE}/api/events`) {
+      if (!this.#hasCookieOrQueryToken(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -360,39 +611,19 @@ export class OrcaTypwriterHostServer {
         try {
           res.write(': ping\n\n');
         } catch {
-          /* ignore */
+          clearInterval(ping);
+          this.pingTimers.delete(ping);
+          this.clients.delete(res);
         }
       }, 25000);
+      ping.unref?.();
+      this.pingTimers.add(ping);
       req.on('close', () => {
         clearInterval(ping);
+        this.pingTimers.delete(ping);
         this.clients.delete(res);
       });
       return;
-    }
-
-    if (p === `${BASE}/api/rpc` && req.method === 'POST') {
-      let body;
-      try {
-        body = JSON.parse(await this.#readBody(req));
-      } catch (e) {
-        return sendJson(res, 400, { ok: false, error: `bad request: ${e?.message || e}` });
-      }
-      const { fn, args = [], oneway } = body || {};
-      try {
-        setOriginHint(req.headers.origin || `http://127.0.0.1:${this.port}`);
-        if (fn === 'workspace:claim') this.claimedRoots.add(args[0]);
-        const value = await this.dispatch.call(fn, args);
-        if (oneway) {
-          res.writeHead(204).end();
-          return;
-        }
-        return sendJson(res, 200, { ok: true, value: value ?? null });
-      } catch (e) {
-        if (!String(fn).startsWith('fs:') && !String(fn).startsWith('agent:')) {
-          this.logger.write(`[rpc] ${fn} failed: ${String(e?.message || e)}`);
-        }
-        return sendJson(res, 200, { ok: false, error: String(e?.message || e) });
-      }
     }
 
     if (p === `${BASE}/shim.js`) {
@@ -401,11 +632,27 @@ export class OrcaTypwriterHostServer {
 
     if (p === BASE || p === `${BASE}/`) {
       if (p === BASE) {
-        res.writeHead(302, { location: `${BASE}/` });
+        const qs = url.search || '';
+        res.writeHead(302, { location: `${BASE}/${qs}` });
         return res.end();
       }
+      if (!this.#hasCookieOrQueryToken(req, url)) {
+        const htmlLock = lockedHtmlPage(this.orcaLocale);
+        res.writeHead(401, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store'
+        });
+        return res.end(htmlLock);
+      }
+
       const activeRoot = await this.store.getActiveRoot();
-      const settings = await this.store.getSettings();
+      const rawSettings = (await this.store.getSettings()) || {};
+      const mappedLocale = normalizeOrcaLocale(this.orcaLocale);
+      const settings = {
+        ...rawSettings,
+        uiLocale: rawSettings.uiLocaleOverride && rawSettings.uiLocale ? rawSettings.uiLocale : mappedLocale
+      };
+
       const qRoot = url.searchParams.get('root');
       let open = activeRoot ? { kind: 'folder', path: activeRoot } : null;
       if (qRoot && existsSync(qRoot)) {
@@ -417,13 +664,16 @@ export class OrcaTypwriterHostServer {
       if (html === null) {
         return sendJson(res, 500, { error: 'app/index.html missing' });
       }
-      const out = injectIndex(html, {
+      const out = injectOrcaIndex(html, {
         bootstrap: { open, settings, hostBuild: hostBuild(), hostStale: await hostStale() },
-        base: `${BASE}/`
+        base: `${BASE}/`,
+        token: this.authToken,
+        locale: mappedLocale
       });
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
-        'cache-control': 'no-store'
+        'cache-control': 'no-store',
+        'set-cookie': `${SESSION_COOKIE}=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=${BASE}`
       });
       return res.end(out);
     }
@@ -457,7 +707,6 @@ export class OrcaTypwriterHostServer {
       });
       const listenPort = Number(this.preferredPort) > 0 ? Number(this.preferredPort) : 0;
       const onError = (err) => {
-        // If a user-configured fixed port is busy, fall back cleanly to ephemeral port 0
         if (listenPort > 0 && err?.code === 'EADDRINUSE') {
           server.listen(0, '127.0.0.1');
           return;
@@ -492,6 +741,13 @@ export class OrcaTypwriterHostServer {
     };
   }
 
+  authenticatedWorkbenchUrl(root = null) {
+    if (!this.port) return null;
+    const base = `http://127.0.0.1:${this.port}${BASE}/?token=${encodeURIComponent(this.authToken)}`;
+    const withRoot = root ? `${base}&root=${encodeURIComponent(root)}` : base;
+    return `${withRoot}#/workspace`;
+  }
+
   async setActiveRoot(root) {
     const clean = typeof root === 'string' && root.trim() ? resolve(root.trim()) : null;
     if (clean && !existsSync(clean)) {
@@ -504,7 +760,8 @@ export class OrcaTypwriterHostServer {
 
   async pickFolder() {
     const cur = (await this.store.getActiveRoot()) || '';
-    const picked = await openFolderDialog({ defaultPath: cur, logger: this.logger });
+    const s = workerStrings(this.orcaLocale);
+    const picked = await openFolderDialog({ defaultPath: cur, title: s.pickFolderTitle, logger: this.logger });
     if (picked) {
       await this.setActiveRoot(picked);
     }
@@ -594,11 +851,23 @@ export class OrcaTypwriterHostServer {
   }
 
   async deployWordSkillToOrca() {
-    const agentsHome = join(homedir(), '.agents');
-    return wordexport.deploySkill(agentsHome);
+    return orcaEnv.wordDeploySkill();
+  }
+
+  async removeWordSkillFromOrca() {
+    return orcaEnv.wordRemoveSkill();
+  }
+
+  isWordSkillDeployed() {
+    return orcaEnv.wordSkillDeployed();
   }
 
   async close() {
+    for (const timer of this.pingTimers) {
+      clearInterval(timer);
+    }
+    this.pingTimers.clear();
+    await this.orcaSession.close();
     this.terminals.killAll();
     this.lsp.stop();
     this.acp.close();
@@ -616,6 +885,7 @@ export class OrcaTypwriterHostServer {
       const srv = this.server;
       this.server = null;
       this.port = 0;
+      srv.closeAllConnections?.();
       await new Promise((resolveFn) => srv.close(() => resolveFn()));
     }
   }
