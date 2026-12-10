@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/cleanified-hpi-research-proposal:0.3.0`,names:{}};export{e as default};

@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/chemicoms-paper:0.1.0`,names:{z:{kind:`module`,from:`@preview/valkyrie:0.2.0`},elements:{kind:`module`},abstracts:{kind:`value`},"template-schema":{kind:`value`},template:{kind:`function`,params:[{name:`body`,positional:!0,required:!0},{name:`args`,variadic:!0}],block:!0}}};export{e as default};

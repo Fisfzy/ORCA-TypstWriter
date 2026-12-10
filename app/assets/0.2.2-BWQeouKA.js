@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/citegeist:0.2.2`,names:{"load-bibliography":{kind:`function`,params:[{name:`bibtex-string`,positional:!0,required:!0},{name:`keep-raw-names`,named:!0,default:`true`},{name:`sentence-case-titles`,named:!0,default:`true`}]}}};export{e as default};

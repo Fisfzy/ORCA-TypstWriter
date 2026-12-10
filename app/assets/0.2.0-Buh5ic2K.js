@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/transl:0.2.0`,names:{transl:{kind:`function`,params:[{name:`from`,named:!0,default:`auto`},{name:`to`,named:!0,default:`auto`},{name:`data`,named:!0,default:`(:)`},{name:`mode`,named:!0,default:`context()`},{name:`expr`,variadic:!0}],block:!1,prints:``}}};export{e as default};

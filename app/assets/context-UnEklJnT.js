@@ -1,0 +1,1 @@
+import{Pt as e,jt as t}from"./client-DDOvgX9b.js";var n=Symbol(`pdf-viewer`),r=function(e){return e[e.UNKNOWN=0]=`UNKNOWN`,e[e.NORMAL=1]=`NORMAL`,e[e.CHANGING=2]=`CHANGING`,e[e.FULLSCREEN=3]=`FULLSCREEN`,e}({});function i(t){e(n,t)}function a(){let e=t(n);if(!e)throw Error(`PdfToolbar must be used inside a PdfViewer component`);return e}export{a as n,i as r,r as t};

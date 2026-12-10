@@ -1,0 +1,1 @@
+var e=/^\s*[\p{L}_{(]/u;function t(t){return e.test(t)}export{t};

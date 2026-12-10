@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/quick-maths:0.2.0`,names:{shorthands:{kind:`function`,params:[{name:`shorthands`,variadic:!0},{name:`body`,positional:!0,required:!0,role:`text`}],block:`content`,prints:`{body}`}}};export{e as default};

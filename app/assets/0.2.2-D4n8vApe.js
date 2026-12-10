@@ -1,0 +1,58 @@
+var e={version:1,id:`@preview/tiefletter:0.2.2`,names:{"document-preset":{kind:`function`,params:[{name:`footer-left`,named:!0,default:`none`,content:!0,role:`text`},{name:`footer-middle`,named:!0,default:`none`,content:!0,role:`text`},{name:`footer-right`,named:!0,default:`none`,content:!0,role:`text`},{name:`banner-image`,named:!0,default:`none`,content:!0,role:`text`},{name:`body`,positional:!0,required:!0}],block:!1},invoice:{kind:`function`,params:[{name:`invoice-number`,named:!0,default:`none`,content:!0,role:`text`},{name:`invoice-date`,named:!0,default:`none`,content:!0,role:`text`},{name:`delivery-date`,named:!0,default:`none`},{name:`seller`,named:!0,default:`(
+    name: none,
+    address: none,
+    uid: none,
+    is-kleinunternehmer: false,
+    tel: none,
+    email: none,
+    signature: false,
+  )`},{name:`footer-middle`,named:!0,default:`none`},{name:`footer-right`,named:!0,default:`none`},{name:`banner-image`,named:!0,default:`none`},{name:`client`,named:!0,default:`(
+    gender-marker: none,
+    full-name: none,
+    short-name: none,
+    address: none,
+    signature: false,
+  )`},{name:`items`,named:!0,default:`none`},{name:`after-table-text`,named:!0,default:`none`,content:!0,role:`text`},{name:`payment-due-date`,named:!0,default:`none`},{name:`iban`,named:!0,default:`none`},{name:`bic`,named:!0,default:`none`},{name:`currency`,named:!0,default:`(
+    currency-thousands-separator: none,
+    currency-comma-separator: none,
+    currency-symbol: none,
+  )`},{name:`custom-salutation`,named:!0,default:`none`}],block:!0},"letter-preset":{kind:`function`,params:[{name:`sender`,named:!0,default:`(
+    name: none,
+    address: none,
+    uid: none,
+    tel: none,
+    email: none,
+    is-kleinunternehmer: false,
+    signature: false,
+  )`},{name:`footer-left`,named:!0,default:`none`},{name:`footer-middle`,named:!0,default:`none`},{name:`footer-right`,named:!0,default:`none`},{name:`banner-image`,named:!0,default:`none`},{name:`addressee`,named:!0,default:`(
+    gender-marker: none,
+    full-name: none,
+    short-name: none,
+    address: none,
+    uid: none,
+    signature: false,
+  )`},{name:`header-left`,named:!0,default:`none`,content:!0,role:`text`},{name:`header-right`,named:!0,default:`none`,content:!0,role:`text`},{name:`custom-salutation`,named:!0,default:`none`},{name:`body`,positional:!0,required:!0}],block:!0},offer:{kind:`function`,params:[{name:`offer-number`,named:!0,default:`none`,content:!0,role:`text`},{name:`offer-date`,named:!0,default:`none`,content:!0,role:`text`},{name:`offer-valid-until`,named:!0,default:`none`},{name:`seller`,named:!0,default:`(
+    name: none,
+    address: none,
+    uid: none,
+    is-kleinunternehmer: none,
+    tel: none,
+    email: none,
+    signature: false,
+  )`},{name:`footer-middle`,named:!0,default:`none`},{name:`footer-right`,named:!0,default:`none`},{name:`banner-image`,named:!0,default:`none`},{name:`client`,named:!0,default:`(
+    gender-marker: none,
+    full-name: none,
+    short-name: none,
+    address: none,
+    signature: false,
+  )`},{name:`items`,named:!0,default:`none`},{name:`offer-text`,named:!0,default:`none`,content:!0,role:`text`},{name:`after-table-text`,named:!0,default:`none`,content:!0,role:`text`},{name:`pre-payment-amount`,named:!0,default:`20`},{name:`proforma-invoice`,named:!0,default:`true`},{name:`currency`,named:!0,default:`(
+    currency-comma-separator: none,
+    currency-symbol: none,
+    currency-thousands-separator: none,
+  )`},{name:`custom-salutation`,named:!0,default:`none`}],block:!0},languages:{kind:`value`,value:`(
+  english-at: "en-at",
+  english-de: "en-de",
+  english-us: "en-us",
+  deutsch-at: "de-at",
+  deutsch-de: "de-de",
+)`}}};export{e as default};

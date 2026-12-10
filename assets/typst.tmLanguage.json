@@ -1,0 +1,106 @@
+{
+  "name": "Typst",
+  "scopeName": "source.typst",
+  "fileTypes": ["typ"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#raw-block" },
+    { "include": "#raw-inline" },
+    { "include": "#math" },
+    { "include": "#heading" },
+    { "include": "#code-keywords" },
+    { "include": "#code-call" },
+    { "include": "#label" },
+    { "include": "#citation" },
+    { "include": "#string" },
+    { "include": "#bold" },
+    { "include": "#italic" },
+    { "include": "#number" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.typst",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.typst",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "raw-block": {
+      "name": "markup.raw.block.typst",
+      "begin": "```[A-Za-z0-9_-]*",
+      "end": "```"
+    },
+    "raw-inline": {
+      "name": "markup.raw.inline.typst",
+      "match": "`[^`]+`"
+    },
+    "math": {
+      "name": "markup.math.typst",
+      "begin": "\\$",
+      "end": "\\$",
+      "patterns": [
+        {
+          "name": "constant.character.escape.typst",
+          "match": "\\\\."
+        },
+        {
+          "name": "string.quoted.double.typst",
+          "match": "\"([^\"\\\\]|\\\\.)*\""
+        },
+        {
+          "name": "entity.name.function.math.typst",
+          "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*(?=\\()"
+        }
+      ]
+    },
+    "heading": {
+      "name": "markup.heading.typst",
+      "match": "^\\s*=+\\s+.*$"
+    },
+    "code-keywords": {
+      "name": "keyword.control.typst",
+      "match": "#?(?:let|set|show|import|include|if|else|for|while|break|continue|return|in|not|and|or|as|context)\\b"
+    },
+    "code-call": {
+      "name": "entity.name.function.typst",
+      "match": "#[a-zA-Z_][a-zA-Z0-9_-]*(?:\\.[a-zA-Z_][a-zA-Z0-9_-]*)*"
+    },
+    "label": {
+      "name": "entity.name.tag.label.typst",
+      "match": "<[a-zA-Z0-9_.:-]+>"
+    },
+    "citation": {
+      "name": "variable.other.citation.typst",
+      "match": "@[a-zA-Z0-9_.:-]+"
+    },
+    "string": {
+      "name": "string.quoted.double.typst",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.typst",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "bold": {
+      "name": "markup.bold.typst",
+      "match": "\\*[^*\\n]+\\*"
+    },
+    "italic": {
+      "name": "markup.italic.typst",
+      "match": "_[^_\\n]+_"
+    },
+    "number": {
+      "name": "constant.numeric.typst",
+      "match": "\\b\\d+(?:\\.\\d+)?(?:pt|mm|cm|in|em|fr|deg|rad|%)?\\b"
+    }
+  }
+}

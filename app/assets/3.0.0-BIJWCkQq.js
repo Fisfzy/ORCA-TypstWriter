@@ -1,0 +1,15 @@
+var e={version:1,id:`@preview/letter-pro:3.0.0`,names:{"letter-formats":{kind:`value`},"letter-generic":{kind:`function`,params:[{name:`format`,named:!0,default:`"DIN-5008-B"`},{name:`header`,named:!0,default:`none`},{name:`footer`,named:!0,default:`none`},{name:`folding-marks`,named:!0,default:`true`},{name:`hole-mark`,named:!0,default:`true`},{name:`address-box`,named:!0,default:`none`},{name:`information-box`,named:!0,default:`none`,content:!0,role:`text`},{name:`reference-signs`,named:!0,default:`none`},{name:`page-numbering`,named:!0,default:`auto`},{name:`margin`,named:!0,default:`(
+    left:   25mm,
+    right:  20mm,
+    top:    20mm,
+    bottom: 20mm,
+  )`},{name:`body`,positional:!0,required:!0,role:`text`}],block:!0,prints:`{body} Page 3 of 5`},"header-simple":{kind:`function`,params:[{name:`name`,positional:!0,required:!0,content:!0,role:`text`},{name:`address`,positional:!0,required:!0,role:`text`},{name:`extra`,named:!0,default:`none`,role:`text`}],block:`content`,prints:`{name} {address} {extra}`},"sender-box":{kind:`function`,params:[{name:`name`,named:!0,default:`none`,role:`text`},{name:`address`,positional:!0,required:!0,role:`text`}],block:!0,prints:`{name}, {address}`},"annotations-box":{kind:`function`,params:[{name:`content`,positional:!0,required:!0,content:!0,role:`text`}],block:!0,prints:`{content}`},"recipient-box":{kind:`function`,params:[{name:`content`,positional:!0,required:!0,content:!0,role:`text`}],block:!0,prints:`{content}`},"address-duobox":{kind:`function`,params:[{name:`sender`,positional:!0,required:!0,role:`text`},{name:`recipient`,positional:!0,required:!0,role:`text`}],block:!0,prints:`{sender} {recipient}`},"address-tribox":{kind:`function`,params:[{name:`sender`,positional:!0,required:!0,role:`text`},{name:`annotations`,positional:!0,required:!0,role:`text`},{name:`recipient`,positional:!0,required:!0,role:`text`},{name:`stamp`,named:!0,default:`false`}],block:!0,prints:`{sender} {annotations} {recipient}`},"letter-simple":{kind:`function`,params:[{name:`format`,named:!0,default:`"DIN-5008-B"`},{name:`header`,named:!0,default:`auto`},{name:`footer`,named:!0,default:`none`},{name:`folding-marks`,named:!0,default:`true`},{name:`hole-mark`,named:!0,default:`true`},{name:`sender`,named:!0,default:`(
+    name: none,
+    address: none,
+    extra: none,
+  )`,part:`author`},{name:`recipient`,named:!0,default:`none`,content:!0,role:`text`},{name:`stamp`,named:!0,default:`false`},{name:`annotations`,named:!0,default:`none`,content:!0,role:`text`},{name:`information-box`,named:!0,default:`none`,content:!0,role:`text`},{name:`reference-signs`,named:!0,default:`none`},{name:`date`,named:!0,default:`none`,content:!0,role:`text`},{name:`subject`,named:!0,default:`none`,content:!0,role:`text`,part:`title`},{name:`page-numbering`,named:!0,default:`auto`},{name:`margin`,named:!0,default:`(
+    left:   25mm,
+    right:  20mm,
+    top:    20mm,
+    bottom: 20mm,
+  )`},{name:`font`,named:!0,default:`"Source Sans Pro"`},{name:`body`,positional:!0,required:!0}],block:!0}}};export{e as default};

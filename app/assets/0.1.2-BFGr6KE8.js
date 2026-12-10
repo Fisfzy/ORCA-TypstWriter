@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/pointless-size:0.1.2`,names:{zh:{kind:`function`,params:[{name:`size`,positional:!0,required:!0},{name:`overrides`,named:!0,default:`()`}]},zihao:{kind:`function`,params:[{name:`size`,positional:!0,required:!0},{name:`overrides`,named:!0,default:`()`}],block:!1}}};export{e as default};

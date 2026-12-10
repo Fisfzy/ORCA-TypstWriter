@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/unichar:0.4.0`,names:{codepoint:{kind:`function`,params:[{name:`code`,positional:!0,required:!0}]}}};export{e as default};

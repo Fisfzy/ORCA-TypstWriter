@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/numbly:0.1.0`,names:{numbly:{kind:`function`,params:[{name:`arr`,variadic:!0},{name:`default`,named:!0,default:`"1."`}],block:!1}}};export{e as default};

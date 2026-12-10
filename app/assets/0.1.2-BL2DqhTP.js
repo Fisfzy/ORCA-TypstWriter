@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/chengsi:0.1.2`,names:{notes:{kind:`function`,params:[{name:`config`,named:!0,default:`(:)`},{name:`body`,positional:!0,required:!0}],block:!0},environments:{kind:`function`,params:[{name:`config`,named:!0,default:`(:)`}],block:!0},defaults:{kind:`value`},themes:{kind:`value`}}};export{e as default};

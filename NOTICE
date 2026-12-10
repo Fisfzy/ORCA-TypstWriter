@@ -1,0 +1,36 @@
+NOTICE
+======
+
+ORCA-TypstWriter (Typwriter for Orca) is an Orca plugin distribution of Typwriter,
+which is a modified derivative of Texpile.
+
+Upstream & Licensing
+--------------------
+1. Texpile — https://github.com/texpile/texpile
+   Copyright the Texpile project contributors.
+   Licensed under the GNU Affero General Public License, version 3 (AGPL-3.0).
+   Full license text is included in LICENSE.
+
+2. Corresponding Source (AGPL-3.0 §6 & §13)
+   This plugin repository distributes the pre-built Typwriter web frontend (`app/`) so
+   Orca users can install and run the plugin directly without a local monorepo build.
+   The complete Corresponding Source for the modified Texpile frontend and managed patch
+   set (`scripts/patches.mjs`) is publicly hosted at:
+     https://github.com/Fisfzy/dsh-typwriter
+
+3. Orca Plugin Adapter (`src/worker.ts`, `src/panel.tsx`, `src/orca/`, `src/mcp/`)
+   Licensed under AGPL-3.0-or-later so the combined work remains under a single
+   AGPL-3.0-or-later license.
+
+4. Bundled Third-Party Components
+   - `vendor/L2Word/` — MIT License, Copyright (c) 2026 Fisfzy (see `vendor/L2Word/LICENSE`).
+   - `tinymist` (Myriad-Dreamin/tinymist) and `typst` (typst/typst) are NOT bundled in
+     this repository; they are licensed under Apache-2.0 and may be installed on demand
+     from their official GitHub releases or resolved from the user's system PATH.
+
+Trademarks
+----------
+The name "Texpile" and the Texpile logo are trademarks of the Texpile project.
+This project is not affiliated with, endorsed by, or published by the Texpile project.
+It uses its own product name ("Typwriter") and original icon artwork (`assets/icon.png`),
+and does not connect to or use the hosted collaboration relay at `collab.texpile.com`.

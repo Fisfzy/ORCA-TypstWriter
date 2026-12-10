@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/codly-languages:0.1.10`,names:{"codly-languages":{kind:`value`}}};export{e as default};

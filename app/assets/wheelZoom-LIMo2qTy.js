@@ -1,0 +1,1 @@
+function e(e){let t=e.deltaMode===1?e.deltaY*40:e.deltaMode===2?e.deltaY*800:e.deltaY;return Math.min(1.1,Math.max(1/1.1,Math.exp(-t/100)))}export{e as t};

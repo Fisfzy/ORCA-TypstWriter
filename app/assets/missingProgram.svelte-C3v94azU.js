@@ -1,0 +1,1 @@
+import"./client-DDOvgX9b.js";import{r as e}from"./layout-0QIUvUed.js";var t=[`latexmk`,`pdflatex`,`lualatex`,`xelatex`,`biber`,`bibtex`,`latexindent`,`synctex`];function n(e){return e===`tinymist`?`typst`:t.includes(e)?`latex`:null}var r=e(null),i=e(!1);function a(e){return n(e)?(e===`tinymist`&&(i.current=!0),r.current=e,!0):!1}export{i,r as n,n as r,a as t};

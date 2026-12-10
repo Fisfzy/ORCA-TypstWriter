@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/hand-in:1.1.0`,names:{assignment:{kind:`function`,params:[{name:`title`,named:!0,default:`""`,part:`title`},{name:`student`,named:!0,default:`(:)`,part:`author`},{name:`subject`,named:!0,default:`(:)`,part:`abstract`},{name:`date`,named:!0,default:`datetime.today()`,part:`date`},{name:`body`,positional:!0,required:!0}]}}};export{e as default};

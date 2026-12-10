@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/rich-counters:0.2.2`,names:{"rich-counter":{kind:`function`,params:[{name:`identifier`,named:!0,default:`none`},{name:`inherited_levels`,named:!0,default:`0`},{name:`inherited_from`,named:!0,default:`heading`}],block:!0}}};export{e as default};

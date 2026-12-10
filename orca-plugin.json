@@ -1,0 +1,132 @@
+{
+  "manifestVersion": 2,
+  "id": "typwriter",
+  "name": "Typwriter",
+  "version": "1.7.8",
+  "description": "Typst academic paper-writing workbench for Orca: 3-column WYSIWYG editor, live tinymist preview, Typst syntax highlighting, Word MathType (zero-OMML) export, and MCP tools for agents.",
+  "author": {
+    "name": "Fisfzy",
+    "url": "https://github.com/Fisfzy"
+  },
+  "repository": "https://github.com/Fisfzy/ORCA-TypstWriter",
+  "homepage": "https://github.com/Fisfzy/ORCA-TypstWriter",
+  "license": "AGPL-3.0-or-later",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "typwriter",
+        "title": "Typwriter",
+        "icon": {
+          "path": "M4.5 3.5h9l3 3v13a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1Z M13.5 3.5V7h3 M7 10.5h6.5 M7 13.5h4.5 M17.5 13.5l3 3-4.5 4.5H13v-3z",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "typwriter",
+        "text": "Typwriter",
+        "icon": "file-text",
+        "tone": "accent",
+        "tooltip": "Open Typwriter Workbench",
+        "command": "typwriter.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "typwriter.open",
+        "title": "Typwriter: Open Paper Workbench",
+        "when": "global"
+      },
+      {
+        "id": "typwriter.compile",
+        "title": "Typwriter: Compile Active Typst Paper",
+        "when": "global"
+      },
+      {
+        "id": "typwriter.syncWorkspace",
+        "title": "Typwriter: Bind Current Orca Workspace",
+        "when": "workspace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "typwriter.open",
+        "key": "Mod+Shift+Y",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "autoSyncWorkspace",
+        "title": "Auto-sync Orca workspace",
+        "description": "Automatically bind Typwriter to the focused Orca workspace whenever it contains .typ files.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "serverPort",
+        "title": "Loopback server port",
+        "description": "Local 127.0.0.1 port for the Typwriter workbench (0 picks a free port automatically).",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 65535
+      },
+      {
+        "key": "toolchainBinDir",
+        "title": "Custom tinymist / typst directory",
+        "description": "Optional directory containing tinymist and typst binaries. Leave empty to use ~/.orca-typwriter/bin and PATH.",
+        "type": "string",
+        "default": "",
+        "placeholder": "e.g. C:\\tools\\typst"
+      }
+    ],
+    "syntaxes": [
+      {
+        "id": "typst",
+        "title": "Typst",
+        "scopeName": "source.typst",
+        "path": "assets/typst.tmLanguage.json",
+        "configuration": "assets/typst.language-config.json",
+        "extensions": [".typ"]
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "typst-paper",
+        "title": "Typst Paper",
+        "extension": ".typ",
+        "template": "assets/paper-template.typ"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "typwriter",
+        "command": "node",
+        "args": ["src/mcp/server.mjs"]
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}

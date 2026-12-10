@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/haw-hamburg-bachelor-thesis:0.10.0`,names:{}};export{e as default};

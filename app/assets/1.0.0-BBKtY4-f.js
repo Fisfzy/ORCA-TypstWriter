@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/datify:1.0.0`,names:{"custom-date-format":{kind:`function`,params:[{name:`date`,positional:!0,required:!0},{name:`pattern`,named:!0,default:`"full"`},{name:`lang`,named:!0,default:`"en"`}]}}};export{e as default};

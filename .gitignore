@@ -1,0 +1,6 @@
+.orca/
+node_modules/
+bin/
+*.log
+.DS_Store
+Thumbs.db

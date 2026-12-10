@@ -1,0 +1,1 @@
+var e=[`letters`,`operators`,`relations`,`arrows`,`delimiters`,`punctuation`,`phonetic`,`other`,`signs`],t={width:1212,height:1184,boxHeight:40};export{t as n,e as t};

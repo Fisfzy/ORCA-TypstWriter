@@ -1,0 +1,6 @@
+var e={version:1,id:`@preview/project-isi-zac:0.1.0`,names:{"title-page":{kind:`function`,params:[{name:`title`,positional:!0,required:!0,content:!0,role:`text`},{name:`authors`,positional:!0,required:!0},{name:`uni-info`,positional:!0,required:!0},{name:`date`,positional:!0,required:!0,content:!0,role:`text`},{name:`img`,positional:!0,required:!0,content:!0,role:`text`}],block:!0},config:{kind:`function`,params:[{name:`display`,named:!0,default:`()`},{name:`title`,named:!0,default:`[]`,content:!0,role:`text`},{name:`authors`,named:!0,default:`()`},{name:`uni-info`,named:!0,default:`(
+    department: none,
+    university: none,
+    faculty: none,
+    academic_year: none,
+  )`},{name:`date`,named:!0,default:`none`,content:!0,role:`text`},{name:`img`,named:!0,default:`none`,content:!0,role:`text`},{name:`body`,positional:!0,required:!0,role:`text`}],block:!0,prints:`Table Of Content Bibliography . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . ⁠6 {body} 4`}},reexports:{"@preview/hydra:0.6.1":[`anchor`,`hydra`]}};export{e as default};

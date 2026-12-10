@@ -1,0 +1,1 @@
+import{ct as e,nt as t,ot as n}from"./client-DDOvgX9b.js";function r(r,i){return i(r()),n(()=>{e(()=>{let e=r();t(()=>i(e))})})}export{r as t};

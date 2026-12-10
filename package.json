@@ -1,0 +1,14 @@
+{
+  "name": "orca-typstwriter",
+  "version": "1.7.8",
+  "private": true,
+  "type": "module",
+  "description": "Typwriter: Typst academic paper-writing workbench plugin for Orca.",
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "sync:dsh": "node scripts/sync-from-dsh.mjs",
+    "validate": "orca plugin validate . --json",
+    "test": "orca plugin test . --json",
+    "check": "orca plugin check . --json"
+  }
+}

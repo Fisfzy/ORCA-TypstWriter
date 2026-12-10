@@ -1,0 +1,1 @@
+import{r as e}from"./layout-0QIUvUed.js";var t=e(0);function n(){t.current+=1}var r=e(0);function i(){r.current+=1}export{i,r as n,n as r,t};

@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/cetz-plot:0.1.1`,names:{version:{kind:`value`},axes:{kind:`module`},plot:{kind:`module`},chart:{kind:`module`}}};export{e as default};

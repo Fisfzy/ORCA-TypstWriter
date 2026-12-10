@@ -1,0 +1,1 @@
+var e=class{listeners=new Map;on(e,t){this.listeners.has(e)||this.listeners.set(e,new Set),this.listeners.get(e).add(t)}off(e,t){this.listeners.get(e)?.delete(t)}dispatch(e,t){let n=this.listeners.get(e);if(n&&n.size!==0)for(let e of n)e({source:this,...t})}destroy(){this.listeners.clear()}};export{e as t};

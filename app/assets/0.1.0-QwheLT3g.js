@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/stundenzettel:0.1.0`,names:{timesheet:{kind:`function`,params:[{name:`name`,named:!0,default:`""`,content:!0,role:`text`,part:`author`},{name:`month`,named:!0,default:`""`,content:!0,role:`text`},{name:`year`,named:!0,default:`""`,content:!0,role:`text`},{name:`content`,positional:!0,required:!0}],block:!0}}};export{e as default};

@@ -1,0 +1,1 @@
+import"./client-DDOvgX9b.js";import{r as e}from"./layout-0QIUvUed.js";var t=e(!1),n={manageTree:!1,compile:!1,git:!1,format:!1,search:!1,terminal:!1,share:!1,comments:!1,agent:!1,project:!1};function r(e){return t.current?n:e.caps}function i(e){return{...e,get caps(){return r(e)}}}export{t as n,i as r,r as t};

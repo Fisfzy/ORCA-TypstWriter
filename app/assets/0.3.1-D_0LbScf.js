@@ -1,0 +1,1 @@
+var e={version:1,id:`@preview/suboutline:0.3.1`,names:{suboutline:{kind:`function`,params:[{name:`title`,named:!0,default:`none`},{name:`target`,named:!0,default:`heading.where(outlined: true)`},{name:`depth`,named:!0,default:`none`},{name:`indent`,named:!0,default:`auto`},{name:`fill`,named:!0,default:`repeat([.], gap: 0.15em)`}],block:!0}}};export{e as default};

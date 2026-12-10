@@ -1,0 +1,20 @@
+var e={version:1,id:`@preview/pro-letter:0.1.1`,names:{"pro-letter":{kind:`function`,params:[{name:`sender`,named:!0,default:`(
+    name: none,
+    company: none,
+    street: none,
+    city: none,
+    state: none,
+    zip: none,
+    phone: none,
+    email: none,
+  )`},{name:`recipient`,named:!0,default:`(
+    name: none,
+    company: none,
+    attention: none,
+    street: none,
+    city: none,
+    state: none,
+    zip: none,
+    phone: none,
+    email: none,
+  )`},{name:`date`,named:!0,default:`none`,content:!0,role:`text`},{name:`subject`,named:!0,default:`none`,content:!0,role:`text`},{name:`salutation`,named:!0,default:`"To whom it may concern,"`,content:!0,role:`text`},{name:`closing`,named:!0,default:`"Sincerely,"`,content:!0,role:`text`},{name:`signer`,named:!0,default:`none`,content:!0,role:`text`},{name:`attachments`,named:!0,default:`none`,content:!0,role:`text`},{name:`notary-page`,named:!0,default:`false`},{name:`font`,named:!0,default:`"Libertinus Serif"`},{name:`size`,named:!0,default:`11pt`},{name:`weight`,named:!0,default:`"light"`},{name:`strong-delta`,named:!0,default:`300`},{name:`lang`,named:!0,default:`"en"`},{name:`paper`,named:!0,default:`"us-letter"`},{name:`margin`,named:!0,default:`1in`},{name:`body`,positional:!0,required:!0,content:!0,role:`text`}],block:!0,prints:`To whom it may concern, {body} Sincerely, 3 of 5`}}};export{e as default};
