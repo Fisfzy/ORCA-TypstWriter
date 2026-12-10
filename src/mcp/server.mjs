@@ -21,12 +21,10 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = process.env.TYPWRITER_PLUGIN_ROOT || resolve(HERE, '..', '..');
 const BIN_DIR = orcaBinDir();
 
-// Include fallback binary dirs read-only in PATH so existing local toolchains are found
+// Include managed & bundled binary dirs read-only in PATH so local toolchains are found
 const extraDirs = [
   BIN_DIR,
-  join(PLUGIN_ROOT, 'bin'),
-  join(PLUGIN_ROOT, '..', 'dsh-typwriter', 'bin'),
-  join(homedir(), '.gemini', 'config', 'plugins', 'typwriter', 'bin')
+  join(PLUGIN_ROOT, 'bin')
 ].filter((d) => existsSync(d));
 if (extraDirs.length) {
   process.env.PATH = [...extraDirs, process.env.PATH || process.env.Path || ''].filter(Boolean).join(delimiter);

@@ -95,7 +95,7 @@ async function assetsOf(repo, tag) {
 	const key = `${repo}@${tag}`;
 	if (releaseAssets.has(key)) return releaseAssets.get(key);
 	const res = await fetch(`https://api.github.com/repos/${repo}/releases/tags/v${tag}`, {
-		headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-typwriter' }
+		headers: { accept: 'application/vnd.github+json', 'user-agent': 'orca-typwriter' }
 	});
 	if (!res.ok) throw new Error(`release ${repo} v${tag}: HTTP ${res.status}`);
 	const json = await res.json();
@@ -127,7 +127,7 @@ function pickAsset(assets, target, ext, cliName) {
  * 并带 Range 断点续传 + 两次重试——国内访问 GitHub release 的现实约束。
  */
 async function fetchOnce(url, dest, { signal, onProgress, received, total }) {
-	const headers = { 'user-agent': 'dsh-typwriter' };
+	const headers = { 'user-agent': 'orca-typwriter' };
 	// 续传：只取还没下到的部分。GitHub 的对象存储对 Range 支持很好（206）
 	if (received > 0) headers.range = `bytes=${received}-`;
 	const res = await fetch(url, { signal, redirect: 'follow', headers });

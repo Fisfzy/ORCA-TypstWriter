@@ -215,3 +215,150 @@ test('orca-env manages skills, plugins, MCP settings, permissions, and opt-in L2
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('OrcaSessionManager waits for done across intermediate messages and ignores stale done while agent wait is active', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'typwriter-orca-turn-'));
+  try {
+    const store = new Store(dir);
+    let readCall = 0;
+    let releaseWait = null;
+    const waitGate = new Promise((r) => {
+      releaseWait = r;
+    });
+
+    const cli = {
+      async runOrcaJson(args) {
+        const cmd = `${args[0]} ${args[1] || ''}`.trim();
+        if (cmd === 'agent installed') {
+          return { ok: true, result: { agents: [{ id: 'claude', name: 'Claude', default: true }] } };
+        }
+        if (cmd === 'worktree ps') {
+          return { ok: true, result: { worktrees: [] } };
+        }
+        if (cmd === 'agent launch') {
+          return { ok: true, result: { outcome: { kind: 'structured', sessionId: 'orca-multi-1' } } };
+        }
+        if (cmd === 'agent send') {
+          return { ok: true, result: { status: 'accepted', receipt: { requestId: 'req-wait-2' } } };
+        }
+        if (cmd === 'agent wait') {
+          await waitGate;
+          return { ok: true, result: { status: 'done', outcome: 'success' } };
+        }
+        if (cmd === 'agent read') {
+          readCall += 1;
+          // Call 1: beforePage on launch (empty)
+          if (readCall === 1) {
+            return { ok: true, result: { state: 'working', entries: [] } };
+          }
+          // Call 2: intermediate assistant text while still working + tool call
+          if (readCall === 2) {
+            return {
+              ok: true,
+              result: {
+                state: 'working',
+                entries: [
+                  { kind: 'message', role: 'user', text: 'Edit intro' },
+                  { kind: 'message', role: 'assistant', text: 'Checking main.typ first...' },
+                  { kind: 'tool', name: 'edit_file', state: 'completed' }
+                ]
+              }
+            };
+          }
+          // Call 3: launch finishes with final assistant message
+          if (readCall === 3) {
+            return {
+              ok: true,
+              result: {
+                state: 'done',
+                entries: [
+                  { kind: 'message', role: 'user', text: 'Edit intro' },
+                  { kind: 'message', role: 'assistant', text: 'Checking main.typ first...' },
+                  { kind: 'tool', name: 'edit_file', state: 'completed' },
+                  { kind: 'message', role: 'assistant', text: 'Updated intro cleanly.' }
+                ]
+              }
+            };
+          }
+          // Call 4 (beforePage on send) & Call 5 (first poll while waitGate still pending): stale 'done' from turn 1
+          if (readCall === 4 || readCall === 5) {
+            if (readCall === 5) setTimeout(() => releaseWait?.(), 15);
+            return {
+              ok: true,
+              result: {
+                state: 'done',
+                entries: [
+                  { kind: 'message', role: 'user', text: 'Edit intro' },
+                  { kind: 'message', role: 'assistant', text: 'Checking main.typ first...' },
+                  { kind: 'tool', name: 'edit_file', state: 'completed' },
+                  { kind: 'message', role: 'assistant', text: 'Updated intro cleanly.' }
+                ]
+              }
+            };
+          }
+          // Call 6+: final read after waitGate resolves with turn 2 reply
+          return {
+            ok: true,
+            result: {
+              state: 'done',
+              entries: [
+                { kind: 'message', role: 'user', text: 'Edit intro' },
+                { kind: 'message', role: 'assistant', text: 'Checking main.typ first...' },
+                { kind: 'tool', name: 'edit_file', state: 'completed' },
+                { kind: 'message', role: 'assistant', text: 'Updated intro cleanly.' },
+                { kind: 'message', role: 'user', text: 'Now compile it' },
+                { kind: 'message', role: 'assistant', text: 'Compiled with 0 errors.' }
+              ]
+            }
+          };
+        }
+        return { ok: false, error: 'unexpected' };
+      }
+    };
+
+    const mgr = new OrcaSessionManager({ store, cli, pollIntervalMs: 10 });
+    const created = await mgr.createSession({ cwd: dir });
+
+    const frames = [];
+    const fakeReq = { on() {} };
+    const fakeRes = {
+      writeHead() {},
+      write(chunk) {
+        const m = /data:\s*(\{.*\})/.exec(String(chunk));
+        if (m) frames.push(JSON.parse(m[1]));
+      },
+      end() {}
+    };
+    await mgr.follow(created.sessionId, fakeReq, fakeRes);
+
+    // Turn 1 (launch): must NOT stop on intermediate assistant message
+    await mgr.prompt({ sessionId: created.sessionId, text: 'Edit intro', requestId: 'r-1' });
+    await new Promise((r) => setTimeout(r, 90));
+
+    const t1Events = frames.filter((f) => f.type === 'event').map((f) => f.event);
+    const t1Texts = t1Events
+      .filter((e) => e.type === 'assistant/message')
+      .map((e) => e.data.message.content[0].text);
+    assert.deepEqual(t1Texts, ['Checking main.typ first...', 'Updated intro cleanly.']);
+    assert.equal(t1Events.filter((e) => e.type === 'turn/end').length, 1);
+
+    // Turn 2 (send): must NOT stop on stale 'done' before agent wait finishes
+    const beforeCount = frames.length;
+    await mgr.prompt({ sessionId: created.sessionId, text: 'Now compile it', requestId: 'r-2' });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const t2Events = frames
+      .slice(beforeCount)
+      .filter((f) => f.type === 'event')
+      .map((f) => f.event);
+    const t2Texts = t2Events
+      .filter((e) => e.type === 'assistant/message')
+      .map((e) => e.data.message.content[0].text);
+    assert.deepEqual(t2Texts, ['Compiled with 0 errors.']);
+    assert.equal(t2Events.filter((e) => e.type === 'turn/end').length, 1);
+
+    await mgr.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

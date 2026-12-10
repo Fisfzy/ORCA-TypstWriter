@@ -120,10 +120,11 @@ export class OrcaSessionManager {
   /**
    * @param {{ store: any, logger?: any, cli?: { runOrcaJson: typeof runOrcaJson } }} opts
    */
-  constructor({ store, logger = null, cli = { runOrcaJson } }) {
+  constructor({ store, logger = null, cli = { runOrcaJson }, pollIntervalMs = 1200 }) {
     this.store = store;
     this.logger = logger;
     this.cli = cli;
+    this.pollIntervalMs = pollIntervalMs;
     this.sessionsFile = join(store.root, 'orca-sessions.json');
     this.sessions = null;
     this.saving = null;
@@ -513,13 +514,14 @@ export class OrcaSessionManager {
     };
   }
 
-  async page({ sessionId, maxMessages = 200 } = {}) {
+  async page({ sessionId, maxMessages = 100 } = {}) {
     const entry = await this.#resolveSessionEntry(sessionId);
     if (!entry.orcaSessionId) {
       return { records: [], hasMore: false };
     }
+    const limit = Math.min(100, Math.max(1, Number(maxMessages) || 100));
     const r = await this.cli.runOrcaJson(
-      ['agent', 'read', `orca_session_id:${entry.orcaSessionId}`, '--limit', String(maxMessages || 200)],
+      ['agent', 'read', `orca_session_id:${entry.orcaSessionId}`, '--limit', String(limit)],
       { timeoutMs: 15_000 }
     );
     if (!r.ok || !Array.isArray(r.result?.entries)) {
@@ -580,6 +582,8 @@ export class OrcaSessionManager {
       }
 
       const realId =
+        r.result?.outcome?.sessionId ||
+        r.result?.outcome?.orcaSessionId ||
         r.result?.orcaSessionId ||
         r.result?.sessionId ||
         r.result?.agent?.orcaSessionId ||
@@ -612,7 +616,12 @@ export class OrcaSessionManager {
       throw new Error(msg);
     }
 
-    const sendRequestId = r.result?.requestId || r.result?.id || null;
+    const sendRequestId =
+      r.result?.receipt?.requestId ||
+      r.result?.mutation?.requestId ||
+      r.result?.requestId ||
+      r.result?.id ||
+      null;
     void this.#trackTurnCompletion(sessionId, entry.orcaSessionId, sendRequestId, turnState);
     return { accepted: true, sessionId };
   }
@@ -620,31 +629,18 @@ export class OrcaSessionManager {
   async #trackTurnCompletion(sessionId, orcaSessionId, sendRequestId, turnState) {
     try {
       const beforePage = await this.page({ sessionId, maxMessages: 100 });
-      let seenTools = new Set(
+      const seenTools = new Set(
         beforePage.records.filter((r) => r.type === 'tool/call' || r.type === 'tool/result').map((r) => `${r.type}:${r.data?.callId}`)
       );
       const initialAssistantCount = beforePage.records.filter((r) => r.type === 'assistant/message').length;
+      let pushedAssistantCount = initialAssistantCount;
+      let seenWorking = false;
 
-      let waitSettled = false;
-      const waitPromise = sendRequestId
-        ? this.cli.runOrcaJson(['agent', 'wait', String(sendRequestId), '--timeout', '300'], { timeoutMs: 310_000 }).finally(() => {
-            waitSettled = true;
-          })
-        : null;
+      const ACTIVE_STATES = new Set(['working', 'running', 'queued', 'thinking', 'streaming']);
+      const ERROR_STATES = new Set(['error', 'failed']);
+      const ABORT_STATES = new Set(['interrupted', 'cancelled']);
 
-      const deadline = Date.now() + 300_000;
-      while (!this.closed && !turnState.cancelled && Date.now() < deadline) {
-        if (waitPromise && waitSettled) break;
-        await new Promise((r) => setTimeout(r, 1200));
-        if (this.closed || turnState.cancelled) break;
-
-        const r = await this.cli.runOrcaJson(
-          ['agent', 'read', `orca_session_id:${orcaSessionId}`, '--limit', '100'],
-          { timeoutMs: 12_000 }
-        );
-        if (!r.ok || !Array.isArray(r.result?.entries)) continue;
-
-        const events = entriesToWireEvents(r.result.entries, { ownRpcIds: this.ownRpcIds });
+      const pushNewEvents = (events) => {
         for (const ev of events) {
           if (ev.type === 'tool/call' || ev.type === 'tool/result') {
             const key = `${ev.type}:${ev.data?.callId}`;
@@ -654,14 +650,64 @@ export class OrcaSessionManager {
             }
           }
         }
-
         const assistants = events.filter((e) => e.type === 'assistant/message');
-        const state = r.result?.state;
-        if (state === 'done' || (!waitPromise && assistants.length > initialAssistantCount)) {
-          const latest = assistants[assistants.length - 1];
-          if (latest) this.#pushEvent(sessionId, latest);
-          this.#pushEvent(sessionId, { type: 'turn/end' });
-          return;
+        if (assistants.length > pushedAssistantCount) {
+          for (let i = pushedAssistantCount; i < assistants.length; i++) {
+            this.#pushEvent(sessionId, assistants[i]);
+          }
+          pushedAssistantCount = assistants.length;
+        }
+        return assistants;
+      };
+
+      let waitSettled = false;
+      const waitPromise = sendRequestId
+        ? this.cli.runOrcaJson(['agent', 'wait', String(sendRequestId), '--timeout', '300'], { timeoutMs: 310_000 }).finally(() => {
+            waitSettled = true;
+          })
+        : null;
+
+      const startedAt = Date.now();
+      const deadline = startedAt + 300_000;
+      while (!this.closed && !turnState.cancelled && Date.now() < deadline) {
+        if (waitPromise && waitSettled) break;
+        await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+        if (this.closed || turnState.cancelled) break;
+        if (waitPromise && waitSettled) break;
+
+        const r = await this.cli.runOrcaJson(
+          ['agent', 'read', `orca_session_id:${orcaSessionId}`, '--limit', '100'],
+          { timeoutMs: 12_000 }
+        );
+        if (!r.ok || !Array.isArray(r.result?.entries)) continue;
+
+        const events = entriesToWireEvents(r.result.entries, { ownRpcIds: this.ownRpcIds });
+        pushNewEvents(events);
+
+        const state = typeof r.result?.state === 'string' ? r.result.state.toLowerCase() : '';
+        if (ACTIVE_STATES.has(state)) {
+          seenWorking = true;
+        }
+
+        // When `agent wait` is tracking an `agent send` turn, let waitPromise authoritatively
+        // decide turn completion so we never mistake the previous turn's lingering `done` state.
+        if (!waitPromise) {
+          if (ERROR_STATES.has(state)) {
+            this.#pushEvent(sessionId, { type: 'turn/error', data: { error: r.error || 'Agent turn failed' } });
+            return;
+          }
+          if (ABORT_STATES.has(state)) {
+            this.#pushEvent(sessionId, { type: 'turn/aborted' });
+            return;
+          }
+          if (state === 'done' && (pushedAssistantCount > initialAssistantCount || seenWorking || Date.now() - startedAt >= 5000)) {
+            this.#pushEvent(sessionId, { type: 'turn/end' });
+            return;
+          }
+          if (!state && pushedAssistantCount > initialAssistantCount) {
+            this.#pushEvent(sessionId, { type: 'turn/end' });
+            return;
+          }
         }
       }
 
@@ -674,11 +720,10 @@ export class OrcaSessionManager {
           { timeoutMs: 12_000 }
         );
         const events = r.ok && Array.isArray(r.result?.entries) ? entriesToWireEvents(r.result.entries, { ownRpcIds: this.ownRpcIds }) : [];
-        const assistants = events.filter((e) => e.type === 'assistant/message');
-        if (assistants.length > initialAssistantCount) {
-          this.#pushEvent(sessionId, assistants[assistants.length - 1]);
-        }
-        if (wr.ok || wr.result?.status === 'done') {
+        pushNewEvents(events);
+
+        const status = wr.result?.status;
+        if (wr.ok || status === 'done' || status === 'shared') {
           this.#pushEvent(sessionId, { type: 'turn/end' });
         } else {
           this.#pushEvent(sessionId, { type: 'turn/error', data: { error: wr.error || 'Agent turn failed' } });
@@ -737,7 +782,7 @@ export class OrcaSessionManager {
     req.on('close', () => this.#removeFollower(sessionId, sub));
 
     try {
-      const { records } = await this.page({ sessionId, maxMessages: 200 });
+      const { records } = await this.page({ sessionId, maxMessages: 100 });
       if (!sub.closed && !this.closed) {
         res.write(`event: frame\ndata: ${JSON.stringify({ type: 'snapshot', records })}\n\n`);
       }

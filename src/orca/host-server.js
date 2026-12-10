@@ -223,9 +223,7 @@ export class OrcaTypwriterHostServer {
     const fallbackBinDirs = [
       ...extraBinDirs,
       binDir,
-      join(pluginRoot, 'bin'),
-      join(pluginRoot, '..', 'dsh-typwriter', 'bin'),
-      join(homedir(), '.gemini', 'config', 'plugins', 'typwriter', 'bin')
+      join(pluginRoot, 'bin')
     ];
     augmentProcessPath(fallbackBinDirs);
 
