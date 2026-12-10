@@ -139,7 +139,7 @@ export class OrcaTypwriterHostServer {
     pluginRoot = DEFAULT_PLUGIN_ROOT,
     dataRoot = orcaDataHome(),
     binDir = orcaBinDir(),
-    preferredPort = 0,
+    preferredPort = 24780,
     extraBinDirs = [],
     onLog = null
   } = {}) {

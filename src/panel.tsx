@@ -234,8 +234,8 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
           <KeyValue
             items={[
               {
-                label: 'Server',
-                value: status.running ? `127.0.0.1:${status.port}` : 'Idle (starts on open)',
+                label: 'Workbench URL',
+                value: status.running ? `http://127.0.0.1:${status.port}` : 'Idle (starts on open)',
                 tone: status.running ? 'success' : 'neutral',
                 code: status.running
               },

@@ -11,6 +11,7 @@ import { openInOrcaTab } from './orca/open-tab.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(HERE, '..');
+const DEFAULT_PORT = 24780;
 
 /** Orca's worker IPC requires strict JSON (no `undefined` properties). */
 function toJson<T>(value: T): T {
@@ -184,7 +185,8 @@ async function runCompile(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer, fi
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  const preferredPort = await readSetting<number>(orca, 'serverPort', 0);
+  const configuredPort = await readSetting<number>(orca, 'serverPort', DEFAULT_PORT);
+  const preferredPort = configuredPort > 0 ? configuredPort : DEFAULT_PORT;
   const customBinDir = await readSetting<string>(orca, 'toolchainBinDir', '');
 
   const host = new OrcaTypwriterHostServer({

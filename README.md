@@ -4,7 +4,7 @@
 
 ## Features
 
-- **Full 3-Column Typst Workbench**: ProseMirror WYSIWYG + source editing, live `tinymist` SVG/WebSocket preview with bidirectional source-to-preview jump, PDF export, and file tree — served on `127.0.0.1` by Orca's persistent `trusted-worker` and opened directly inside Orca's embedded browser tab (`Mod+Shift+Y` or Status Bar `Typwriter`).
+- **Full 3-Column Typst Workbench**: ProseMirror WYSIWYG + source editing, live `tinymist` SVG/WebSocket preview with bidirectional source-to-preview jump, PDF export, and file tree — served on a fixed local address **`http://127.0.0.1:24780`** (configurable via `serverPort`, auto-fallback if occupied) by Orca's persistent `trusted-worker` and opened directly inside Orca's embedded browser tab (`Mod+Shift+Y` or Status Bar `Typwriter`). Because the origin stays fixed, Typwriter's UI layout, theme, and pinned Orca browser tabs persist across restarts.
 - **Native Orca Sidebar Control Panel**: Built with Orca declarative Components (`ui: "components"`):
   - One-click **Open Workbench** (Orca embedded tab or external browser)
   - Automatic & manual **Orca Workspace Sync** (`workspace.changed`)
