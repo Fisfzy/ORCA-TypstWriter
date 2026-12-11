@@ -248,6 +248,29 @@ async function handleOpenExternal(): Promise<void> {
   }
 }
 
+/** Closes the workbench's Orca tabs and stops its server; a tab Orca would not close is a warning, not a failure. */
+async function handleCloseWorkbench(): Promise<void> {
+  set(busyActionAtom, 'close');
+  set(noticeAtom, null);
+  try {
+    // Closing the tabs goes through the Orca CLI, which may be slow to answer
+    const res = await plugin.request('typwriter.closeWorkbench', undefined, { timeoutMs: 120000 });
+    set(statusAtom, res.status);
+    if (!res.ok) {
+      set(noticeAtom, { tone: 'danger', text: res.error ?? 'Failed to close workbench.' });
+    } else {
+      set(noticeAtom, {
+        tone: res.error ? 'warning' : 'success',
+        text: res.error ? `${tr('noticeClosedWorkbench')} (${res.error})` : tr('noticeClosedWorkbench')
+      });
+    }
+  } catch (err) {
+    set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
+  } finally {
+    set(busyActionAtom, null);
+  }
+}
+
 async function handleSyncWorkspace(): Promise<void> {
   set(busyActionAtom, 'sync');
   set(noticeAtom, null);
@@ -468,6 +491,11 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
             {status.workbenchUrl ? (
               <Button variant="outline" icon="globe" disabled={busy !== null} onPress={handleOpenExternal}>
                 {tr('btnExternalBrowser')}
+              </Button>
+            ) : null}
+            {status.running ? (
+              <Button variant="outline" tone="danger" icon="close" disabled={busy !== null} onPress={handleCloseWorkbench}>
+                {tr('btnCloseWorkbench')}
               </Button>
             ) : null}
           </Row>

@@ -70,6 +70,109 @@ test('renders workbench status and opens workbench on button press', async () =>
   assert.deepEqual(panel.refusals, []);
 });
 
+/** The status after "Close Typwriter": the server is down, and nothing points at it any more. */
+const idleStatus: TypwriterStatus = { ...sampleStatus, running: false, port: 0, workbenchUrl: null };
+/** Shown only while the workbench runs. */
+const closeButton = { role: 'button', text: /^Close Typwriter$/ };
+
+test('closes Typwriter from the sidebar: the workbench goes idle and the button goes with it', async () => {
+  const closeInputs: unknown[] = [];
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      'typwriter.closeWorkbench': (input) => {
+        closeInputs.push(input);
+        return { ok: true, closedTabs: 1, status: idleStatus };
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  // Only a running workbench offers to be closed.
+  assert.ok(panel.find(closeButton));
+  assert.equal(panel.find(closeButton)?.disabled, false);
+  assert.deepEqual(closeInputs, []);
+
+  await panel.press(closeButton);
+
+  assert.deepEqual(closeInputs, [undefined]);
+  assert.ok(panel.find({ text: 'Closed Typwriter workbench and stopped the background server.' }));
+  // The status on screen is the idle one closeWorkbench answered with.
+  assert.ok(panel.find({ type: 'KeyValue', text: /Workbench URL Idle \(starts on open\)/ }));
+  assert.ok(panel.find({ text: 'Ready' }));
+  assert.equal(panel.find({ text: 'Live' }), null);
+  assert.equal(panel.find(closeButton), null);
+  assert.equal(panel.find({ role: 'button', text: /^Browser$/ }), null);
+  // Starting it again is one press away.
+  assert.equal(panel.find({ role: 'button', text: /Open Workbench/ })?.disabled, false);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+  assert.deepEqual(host.refusals, []);
+  assert.deepEqual(panel.warnings, []);
+});
+
+test('reports a failed close as a notice and leaves the running workbench as it was', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      'typwriter.closeWorkbench': () => {
+        throw new Error('loopback server did not stop');
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  await panel.press(closeButton);
+  assert.ok(panel.find({ text: /loopback server did not stop/ }));
+  // The workbench on screen is untouched, and it can be closed again.
+  assert.ok(panel.find({ type: 'KeyValue', text: /Workbench URL http:\/\/127\.0\.0\.1:49210/ }));
+  assert.equal(panel.find(closeButton)?.disabled, false);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('warns, and still shows the workbench as closed, when the server stopped but Orca would not close its tab', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      'typwriter.closeWorkbench': { ok: true, closedTabs: 0, error: 'Orca CLI 超时（15s）', status: idleStatus }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  await panel.press(closeButton);
+  assert.equal(panel.find({ type: 'Callout' })?.props.tone, 'warning');
+  assert.ok(panel.find({ text: /Closed Typwriter workbench and stopped the background server\. \(Orca CLI 超时（15s）\)/ }));
+  assert.equal(panel.find(closeButton), null);
+  assert.ok(panel.find({ type: 'KeyValue', text: /Workbench URL Idle \(starts on open\)/ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test("names the Close button and its notice in the panel's language", async () => {
+  const closed = { ok: true, closedTabs: 1, status: idleStatus };
+  for (const [locale, button, notice] of [
+    ['zh-CN', '关闭 Typwriter', '已关闭 Typwriter 工作台并停止后台服务。'],
+    ['zh-TW', '關閉 Typwriter', '已關閉 Typwriter 工作台並停止背景服務。'],
+    ['de-DE', 'Typwriter schließen', 'Typwriter-Arbeitsbereich und Hintergrunddienst wurden beendet.'],
+    ['pt-BR', 'Fechar Typwriter', 'Bancada Typwriter e serviço em segundo plano encerrados.'],
+    ['en-US', 'Close Typwriter', 'Closed Typwriter workbench and stopped the background server.']
+  ]) {
+    const host = mockHost({ requests: { 'typwriter.status': sampleStatus, 'typwriter.closeWorkbench': closed } });
+    panel = await mount(panelModule, { host, locale });
+    assert.ok(panel.find({ role: 'button', text: button }), `${locale}: the button is named`);
+
+    await panel.press({ role: 'button', text: button });
+
+    assert.ok(panel.find({ text: notice }), `${locale}: the notice is shown`);
+    assert.equal(panel.find({ role: 'button', text: button }), null, `${locale}: the button is gone once closed`);
+    assert.deepEqual(panel.errors, []);
+    assert.deepEqual(panel.refusals, []);
+    await panel.unmount();
+    panel = undefined;
+  }
+});
+
 test('compiles paper and displays diagnostics on error', async () => {
   const failed = { ok: false, error: 'compile-failed', detail: 'error: missing brace at main.typ:4', ms: 120 };
   const host = mockHost({

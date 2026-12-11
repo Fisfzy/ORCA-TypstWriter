@@ -17,7 +17,7 @@ import { assertInsideRoots } from './host/fsops.js';
 import { OrcaTypwriterHostServer, listTypFiles } from './orca/host-server.js';
 import { runOrcaJson } from './orca/orca-cli.js';
 import { openOrcaDiff } from './orca/orca-git.js';
-import { openInOrcaTab } from './orca/open-tab.js';
+import { closeOrcaTabs, openInOrcaTab } from './orca/open-tab.js';
 import { normalizeOrcaLocale, workerStrings } from './orca/locale.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -257,6 +257,37 @@ async function openWorkbench(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer,
   });
 }
 
+/**
+ * Closes the workbench: its Orca tabs first, so no page is left watching its own server go, then
+ * the loopback server with everything it runs. The tabs are best-effort (a host without the Orca
+ * CLI has none to close, and `TYPWRITER_SKIP_TAB_CLOSE=1` leaves them to the user), so a tab Orca
+ * would not close is named in `error` while `ok` says whether the server stopped.
+ */
+async function closeWorkbench(
+  orca: OrcaWorkerApi,
+  host: OrcaTypwriterHostServer
+): Promise<{ ok: boolean; closedTabs: number; status: TypwriterStatus; error?: string }> {
+  const errors: string[] = [];
+  let closedTabs = 0;
+  const baseUrl = host.endpointInfo().baseUrl;
+  if (baseUrl && process.env.TYPWRITER_SKIP_TAB_CLOSE !== '1') {
+    const tabs = await closeOrcaTabs(baseUrl);
+    closedTabs = tabs.closedCount;
+    if (!tabs.ok) errors.push(tabs.error);
+  }
+  // The tab that held the authenticated page is gone: the next open navigates a fresh one
+  sessionTabAuthenticated = false;
+  try {
+    await host.close();
+  } catch (err) {
+    errors.push(String((err as Error)?.message || err));
+  }
+  const s = workerStrings(host.orcaLocale);
+  await updateStatusBar(orca, { text: s.statusReady, tone: 'neutral', tooltip: s.openTooltip });
+  const status = await pushStatus(orca, host);
+  return toJson({ ok: !status.running, closedTabs, status, ...(errors.length ? { error: errors.join('; ') } : {}) });
+}
+
 async function runCompile(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer, file?: string) {
   isCompiling = true;
   const s = workerStrings(host.orcaLocale);
@@ -409,6 +440,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('typwriter.openWorkbench', async (input) => {
     return toJson(await openWorkbench(orca, host, input?.root));
+  });
+
+  orca.panels.handle('typwriter.closeWorkbench', async () => {
+    return toJson(await closeWorkbench(orca, host));
   });
 
   orca.panels.handle('typwriter.syncWorkspace', async () => {

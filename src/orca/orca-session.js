@@ -968,7 +968,8 @@ export class OrcaSessionManager {
     await this.#saveSessions();
 
     if (requestId) this.ownRpcIds.add(requestId);
-    const turnState = { cancelled: false };
+    // `abort` stops the turn's `agent wait` child when the workbench closes underneath it
+    const turnState = { cancelled: false, abort: new AbortController() };
     this.activeTurns.set(sessionId, turnState);
     // Orca's edit tools read the whole file first: keep the agent inside the cited range.
     const outgoing = body.includes('[AG-EDIT]') ? `${body}${AGENT_EDIT_NOTE}` : body;
@@ -1111,7 +1112,10 @@ export class OrcaSessionManager {
 
       let waitSettled = false;
       const waitPromise = sendRequestId
-        ? this.cli.runOrcaJson(['agent', 'wait', String(sendRequestId), '--timeout', '300'], { timeoutMs: 310_000 }).finally(() => {
+        ? this.cli.runOrcaJson(['agent', 'wait', String(sendRequestId), '--timeout', '300'], {
+            timeoutMs: 310_000,
+            signal: turnState.abort.signal
+          }).finally(() => {
             waitSettled = true;
           })
         : null;
@@ -1343,6 +1347,8 @@ export class OrcaSessionManager {
     this.closed = true;
     for (const turn of this.activeTurns.values()) {
       turn.cancelled = true;
+      // Its `agent wait` child polls Orca for up to five minutes, and nobody is left to hear it
+      turn.abort?.abort();
     }
     this.activeTurns.clear();
     for (const [sessionId, set] of [...this.followers.entries()]) {
@@ -1358,5 +1364,13 @@ export class OrcaSessionManager {
     this.followers.clear();
     this.turnSnapshots.clear();
     this.lastTurnDiff.clear();
+  }
+
+  /**
+   * After close() the manager takes workbench sessions again. What close() dropped (followers,
+   * turn snapshots, last turn diffs) stays dropped: the reopened workbench starts over.
+   */
+  reopen() {
+    this.closed = false;
   }
 }

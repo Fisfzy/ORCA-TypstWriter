@@ -435,6 +435,74 @@ test('OrcaSessionManager waits for done across intermediate messages and ignores
   }
 });
 
+test('OrcaSessionManager close() lets go of a turn parked on `agent wait`, and reopen() takes sessions again', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'typwriter-orca-reopen-'));
+  try {
+    const store = new Store(dir);
+    const state = { working: true };
+    let waits = 0;
+    let releaseWait = null;
+    const cli = workingAgentCli(state, {
+      'agent send': () => ({ ok: true, result: { receipt: { requestId: 'req-send' } } }),
+      // Like the real CLI, the call stays pending until the agent's turn is over
+      'agent wait': async () => {
+        waits += 1;
+        await new Promise((r) => {
+          releaseWait = r;
+        });
+        return { ok: true, result: { status: 'done' } };
+      }
+    });
+    const mgr = new OrcaSessionManager({ store, cli, pollIntervalMs: 5 });
+    const { sessionId } = await mgr.createSession({ cwd: dir });
+    const frames = await attachFollower(mgr, sessionId);
+
+    // Turn 1 (launch) comes to an end, as in the other tests
+    await mgr.prompt({ sessionId, text: 'Read the paper', requestId: 'req-0' });
+    await waitFor(() => callsFor(cli, 'read').length >= 3, 'the agent to start working');
+    state.working = false;
+    await waitFor(() => eventTypes(frames).includes('turn/end'), 'the launch turn to end');
+
+    // Turn 2 (send) is tracked by an `agent wait` child when the workbench closes
+    await mgr.prompt({ sessionId, text: 'Revise the intro', requestId: 'req-1' });
+    await waitFor(() => waits === 1, 'the turn to be tracked by `agent wait`');
+    const waitOptions = cli.options[cli.calls.findIndex((c) => c[0] === 'agent' && c[1] === 'wait')];
+    assert.equal(waitOptions.signal.aborted, false);
+    assert.equal(mgr.activeTurns.size, 1);
+
+    // ---- close(): the workbench goes away under a turn that is still running ----
+    const atClose = frames.length;
+    await mgr.close();
+    assert.equal(mgr.closed, true);
+    // The `agent wait` child is told to stop: nobody is left to hear what the agent does next
+    assert.equal(waitOptions.signal.aborted, true);
+    assert.equal(mgr.activeTurns.size, 0);
+    assert.equal(mgr.followers.size, 0);
+    releaseWait();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(frames.length, atClose, 'nothing more reaches the page that was closed');
+
+    // ---- reopen(): the next workbench gets its sessions again ----
+    mgr.reopen();
+    assert.equal(mgr.closed, false);
+    const again = await attachFollower(mgr, sessionId);
+    assert.deepEqual(
+      again.map((f) => f.type),
+      ['snapshot']
+    );
+    await mgr.prompt({ sessionId, text: 'Tighten it', requestId: 'req-2' });
+    await waitFor(() => waits === 2, 'the new turn to be tracked by `agent wait`');
+    releaseWait();
+    await waitFor(() => eventTypes(again).includes('turn/end'), 'the turn after the reopen to end');
+    // One turn ended: the new one, not the one the close cancelled
+    assert.deepEqual(eventTypes(again), ['turn/end']);
+
+    await mgr.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- Enriched tool names ----
 
 test('entriesToWireEvents names tool calls after the file they touched', () => {

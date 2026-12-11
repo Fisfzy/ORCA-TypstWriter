@@ -233,6 +233,9 @@ export class OrcaTypwriterHostServer {
     this.emit = (channel, payload) => {
       const frame = `event: ${channel}\ndata: ${JSON.stringify(payload)}\n\n`;
       if (this.clients.size === 0) {
+        // Between close() and the next start() no page is listening: what the children still emit
+        // as they go down would only be replayed to the next workbench.
+        if (this.stopped) return;
         this.pendingFrames.push(frame);
         if (this.pendingFrames.length > 500) this.pendingFrames.shift();
         return;
@@ -312,6 +315,10 @@ export class OrcaTypwriterHostServer {
     this.server = null;
     this.port = 0;
     this.starting = null;
+    /** The teardown a close() is running; a start() that comes meanwhile waits for it. */
+    this.closing = null;
+    /** Set by close(), cleared when start() listens again: in between no page can be listening. */
+    this.stopped = false;
   }
 
   setOrcaLocale(bcp47) {
@@ -763,6 +770,9 @@ export class OrcaTypwriterHostServer {
   }
 
   async start() {
+    // A close still running owns the server: it finishes first, or the new server would be torn
+    // down together with the old one.
+    if (this.closing) await this.closing;
     if (this.server && this.port) {
       return this.endpointInfo();
     }
@@ -793,6 +803,10 @@ export class OrcaTypwriterHostServer {
         this.server = server;
         this.port = typeof addr === 'object' && addr ? addr.port : 0;
         this.starting = null;
+        // A new workbench: the session bridge takes sessions again, and the last one's events
+        // were dropped rather than kept for this one.
+        this.stopped = false;
+        this.orcaSession.reopen();
         const msg = `[typwriter-orca] listening on http://127.0.0.1:${this.port}${BASE}/#/workspace`;
         this.logger.write(msg);
         this.onLog?.(msg);
@@ -934,17 +948,44 @@ export class OrcaTypwriterHostServer {
     return orcaEnv.wordSkillDeployed();
   }
 
-  async close() {
+  /**
+   * Stops the loopback server with everything the workbench runs: its SSE streams, the tinymist
+   * LSP, the terminals, the preview server and the file watcher. What is left is the host as it
+   * was before its first start() (the bound paper folder and the settings included), so the next
+   * start() serves a clean workbench. Never rejects; a call that comes while one is running
+   * answers with that one.
+   */
+  close() {
+    if (!this.closing) {
+      this.closing = this.#teardown()
+        .catch((e) => {
+          this.logger.write(`[typwriter-orca] close failed: ${String(e?.message || e)}`);
+        })
+        .finally(() => {
+          this.closing = null;
+        });
+    }
+    return this.closing;
+  }
+
+  async #teardown() {
+    // A start() still listening would settle into a server nobody owns: let it land first, then
+    // close it with the rest.
+    if (this.starting) await this.starting.catch(() => {});
+    this.stopped = true;
+    const server = this.server;
+    this.server = null;
+    this.port = 0;
+    // Stop listening at once, and do not wait for keep-alive and SSE sockets to time out.
+    const serverClosed = new Promise((resolveFn) => {
+      if (!server) return resolveFn();
+      server.close(() => resolveFn());
+      server.closeAllConnections?.();
+    });
     for (const timer of this.pingTimers) {
       clearInterval(timer);
     }
     this.pingTimers.clear();
-    await this.orcaSession.close();
-    this.terminals.killAll();
-    this.lsp.stop();
-    this.acp.close();
-    this.previewServer.close();
-    this.watcher.stop();
     for (const res of this.clients) {
       try {
         res.end();
@@ -953,12 +994,29 @@ export class OrcaTypwriterHostServer {
       }
     }
     this.clients.clear();
-    if (this.server) {
-      const srv = this.server;
-      this.server = null;
-      this.port = 0;
-      srv.closeAllConnections?.();
-      await new Promise((resolveFn) => srv.close(() => resolveFn()));
+    // Each one runs even when the one before it fails: a child that will not stop must not keep
+    // the others alive.
+    for (const [what, stop] of [
+      ['orca sessions', () => this.orcaSession.close()],
+      ['terminals', () => this.terminals.killAll()],
+      ['lsp', () => this.lsp.stop()],
+      ['acp', () => this.acp.close()],
+      ['preview server', () => this.previewServer.close()],
+      ['watcher', () => this.watcher.stop()]
+    ]) {
+      try {
+        await stop();
+      } catch (e) {
+        this.logger.write(`[typwriter-orca] close: ${what} did not stop: ${String(e?.message || e)}`);
+      }
     }
+    // What the closed workbench queued up or claimed belongs to it alone: the next workbench
+    // claims its folder again when its page loads.
+    this.pendingFrames.length = 0;
+    this.claimedRoots.clear();
+    await serverClosed;
+    const msg = '[typwriter-orca] stopped';
+    this.logger.write(msg);
+    this.onLog?.(msg);
   }
 }

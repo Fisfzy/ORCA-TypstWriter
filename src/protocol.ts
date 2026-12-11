@@ -124,6 +124,11 @@ declare module 'orca' {
     'typwriter.setLocale': { input: { locale: string }; output: { ok: boolean; locale: string } }
     'typwriter.setTheme': { input: { colorScheme: 'light' | 'dark' }; output: { ok: boolean; colorScheme: 'light' | 'dark' } }
     'typwriter.openWorkbench': { input?: { root?: string }; output: OpenWorkbenchResult }
+    /**
+     * Closes the workbench's Orca tabs and stops its loopback server. `status` is the idle status
+     * after the stop; `error` names a tab Orca would not close, which does not keep `ok` down.
+     */
+    'typwriter.closeWorkbench': { output: { ok: boolean; closedTabs: number; status: TypwriterStatus; error?: string } }
     'typwriter.syncWorkspace': { output: TypwriterStatus }
     'typwriter.bindFolder': { input: { path: string }; output: TypwriterStatus }
     'typwriter.pickFolder': { output: { picked: string | null; status: TypwriterStatus } }
