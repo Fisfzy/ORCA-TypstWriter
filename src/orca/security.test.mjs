@@ -106,6 +106,9 @@ test('host-server enforces token auth, Host/Origin checks, Content-Type, and fas
       ['POST', '/typwriter/api/rpc', JSON.stringify({ fn: 'settings:get', args: [] })],
       ['POST', '/typwriter/api/fs-browse/list', JSON.stringify({})],
       ['POST', '/typwriter/api/orca-session/list', JSON.stringify({})],
+      ['POST', '/typwriter/api/orca-session/turnDiff', JSON.stringify({})],
+      ['POST', '/typwriter/api/orca-session/revertTurn', JSON.stringify({})],
+      ['POST', '/typwriter/api/orca-session/openInOrca', JSON.stringify({})],
       ['GET', '/typwriter/api/events', undefined],
       ['GET', `/typwriter/api/file?path=${encodeURIComponent(join(wsDir, 'main.typ'))}`, undefined],
       ['POST', '/typwriter/api/pdf-save?name=test.pdf', 'PDF']
@@ -185,6 +188,27 @@ test('host-server enforces token auth, Host/Origin checks, Content-Type, and fas
     const catJson = await catRes.json();
     assert.equal(catJson.ok, true);
     assert.equal(catJson.value.groups[0].id, 'claude');
+
+    // 8. Legacy DSH ACP is inert: its RPCs are refused, and `dsh` is never spawned. The `acp` slot
+    //    holds the stub, whose start() refuses instead of starting a process.
+    assert.deepEqual(await srv.acp.start(), { ok: false, reason: 'orca-native' });
+    for (const [fn, args, refused] of [
+      [
+        'acp:prewarm',
+        [],
+        { ok: false, reason: 'orca-native', error: 'Legacy ACP is disabled; use Orca native session bridge' }
+      ],
+      ['agent:run', [{}], { ok: false, error: 'Inline refine is replaced by Orca Agent selection editing' }]
+    ]) {
+      const legacyRes = await fetch(`${base}/typwriter/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-typwriter-token': srv.authToken },
+        body: JSON.stringify({ fn, args })
+      });
+      const legacyJson = await legacyRes.json();
+      assert.equal(legacyJson.ok, true, `${fn} should be answered`);
+      assert.deepEqual(legacyJson.value, refused, `${fn} should be refused`);
+    }
 
     const t0 = Date.now();
     await srv.close();

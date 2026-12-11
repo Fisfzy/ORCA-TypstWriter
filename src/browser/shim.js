@@ -84,7 +84,19 @@
       sessionFollowClosed: 'Orca 会话流不可用（会话可能已结束）',
       sessionFollowDisconnected: 'Orca 会话流断开',
       hostStaleBanner: '写作台的宿主代码已更新，但 Orca 还在运行旧版本，新功能暂时不可用。请在 Orca 的「插件」页把 Typwriter 关掉再打开，或重启 Orca。',
-      hostStaleDismiss: '知道了'
+      hostStaleDismiss: '知道了',
+      switchedAgentNewChat: '已切换到 {agent}，并开启新对话',
+      turnDiffSummary: 'AI 本轮修改了 {files} 个文件 (+{added} / -{removed})',
+      viewDiff: '查看 Diff',
+      revertTurn: '撤销本轮',
+      revertedToast: '已撤销本轮 AI 修改（{files} 个文件）',
+      revertFailed: '撤销失败：{err}',
+      diffModalTitle: '本轮 AI 文件修改对比',
+      agentQuickSwitchLabel: 'Orca 代理',
+      openInOrcaBtn: '查看 Orca 会话 ID',
+      copiedOrcaId: '已复制 Orca 会话 ID：{id}',
+      noOrcaSessionYet: '当前对话尚未发送消息，发送首条消息后会在 Orca 中创建会话。',
+      closeBtn: '关闭'
     },
     'zh-Hant': {
       hostNeedsRestart: '此功能需要更新後的宿主程式碼：請重啟 Orca，或在「外掛」頁將 Typwriter 關閉後再開啟。',
@@ -126,7 +138,19 @@
       sessionFollowClosed: 'Orca 工作階段串流無法使用（工作階段可能已結束）',
       sessionFollowDisconnected: 'Orca 工作階段串流中斷',
       hostStaleBanner: '寫作台的宿主程式碼已更新，但 Orca 仍在執行舊版本。請在 Orca 外掛頁面停用並重新啟用 Typwriter，或重啟 Orca。',
-      hostStaleDismiss: '知道了'
+      hostStaleDismiss: '知道了',
+      switchedAgentNewChat: '已切換到 {agent}，並開啟新對話',
+      turnDiffSummary: 'AI 本輪修改了 {files} 個檔案 (+{added} / -{removed})',
+      viewDiff: '查看 Diff',
+      revertTurn: '復原本輪',
+      revertedToast: '已復原本輪 AI 修改（{files} 個檔案）',
+      revertFailed: '復原失敗：{err}',
+      diffModalTitle: '本輪 AI 檔案修改對比',
+      agentQuickSwitchLabel: 'Orca 代理',
+      openInOrcaBtn: '查看 Orca 工作階段 ID',
+      copiedOrcaId: '已複製 Orca 工作階段 ID：{id}',
+      noOrcaSessionYet: '目前對話尚未傳送訊息，傳送第一則訊息後會在 Orca 中建立工作階段。',
+      closeBtn: '關閉'
     },
     de: {
       hostNeedsRestart: 'Diese Funktion erfordert neu geladenen Host-Code: Bitte starten Sie Orca neu oder laden Sie Typwriter unter Plugins neu.',
@@ -168,7 +192,19 @@
       sessionFollowClosed: 'Orca-Sitzungsstream nicht verfügbar (Sitzung evtl. beendet)',
       sessionFollowDisconnected: 'Orca-Sitzungsstream getrennt',
       hostStaleBanner: 'Der Typwriter-Host wurde aktualisiert, aber Orca führt noch eine ältere Version aus. Bitte Typwriter neu starten.',
-      hostStaleDismiss: 'OK'
+      hostStaleDismiss: 'OK',
+      switchedAgentNewChat: 'Zu {agent} gewechselt und ein neuer Chat gestartet',
+      turnDiffSummary: 'Die KI hat in dieser Runde {files} Datei(en) geändert (+{added} / -{removed})',
+      viewDiff: 'Diff anzeigen',
+      revertTurn: 'Runde rückgängig',
+      revertedToast: 'KI-Änderungen der Runde rückgängig gemacht ({files} Datei(en))',
+      revertFailed: 'Rückgängig machen fehlgeschlagen: {err}',
+      diffModalTitle: 'Datei-Änderungen der KI-Runde',
+      agentQuickSwitchLabel: 'Orca-Agent',
+      openInOrcaBtn: 'Orca-Sitzungs-ID anzeigen',
+      copiedOrcaId: 'Orca-Sitzungs-ID kopiert: {id}',
+      noOrcaSessionYet: 'Noch keine Orca-Sitzung – nach der ersten Nachricht wird eine erstellt.',
+      closeBtn: 'Schließen'
     },
     'pt-BR': {
       hostNeedsRestart: 'Este recurso requer código de host atualizado: reinicie o Orca ou recarregue o Typwriter na aba Plugins.',
@@ -210,7 +246,19 @@
       sessionFollowClosed: 'Stream da sessão Orca indisponível (a sessão pode ter terminado)',
       sessionFollowDisconnected: 'Stream da sessão Orca desconectado',
       hostStaleBanner: 'O código do host do Typwriter foi atualizado, mas o Orca ainda executa uma versão antiga. Reinicie o plugin ou o Orca.',
-      hostStaleDismiss: 'Entendi'
+      hostStaleDismiss: 'Entendi',
+      switchedAgentNewChat: 'Trocado para {agent} e novo chat iniciado',
+      turnDiffSummary: 'A IA alterou {files} arquivo(s) nesta rodada (+{added} / -{removed})',
+      viewDiff: 'Ver Diff',
+      revertTurn: 'Reverter rodada',
+      revertedToast: 'Edições da IA revertidas ({files} arquivo(s))',
+      revertFailed: 'Falha ao reverter: {err}',
+      diffModalTitle: 'Alterações de arquivos da IA nesta rodada',
+      agentQuickSwitchLabel: 'Agente do Orca',
+      openInOrcaBtn: 'Ver ID da sessão do Orca',
+      copiedOrcaId: 'ID da sessão do Orca copiado: {id}',
+      noOrcaSessionYet: 'Ainda não há sessão do Orca — envie a primeira mensagem para criá-la.',
+      closeBtn: 'Fechar'
     },
     en: {
       hostNeedsRestart: 'This feature requires updated host code: restart Orca or reload Typwriter in Plugins.',
@@ -252,7 +300,19 @@
       sessionFollowClosed: 'Orca session stream unavailable (session may have ended)',
       sessionFollowDisconnected: 'Orca session stream disconnected',
       hostStaleBanner: 'Typwriter host code on disk is newer than the running Orca worker. Reload Typwriter in Plugins or restart Orca.',
-      hostStaleDismiss: 'Dismiss'
+      hostStaleDismiss: 'Dismiss',
+      switchedAgentNewChat: 'Switched to {agent} and started a new chat',
+      turnDiffSummary: 'AI changed {files} file(s) (+{added} / -{removed})',
+      viewDiff: 'View Diff',
+      revertTurn: 'Revert Turn',
+      revertedToast: 'Reverted AI edits ({files} file(s))',
+      revertFailed: 'Revert failed: {err}',
+      diffModalTitle: 'AI Turn File Diff',
+      agentQuickSwitchLabel: 'Orca Agent',
+      openInOrcaBtn: 'Orca Session Info',
+      copiedOrcaId: 'Copied Orca session ID: {id}',
+      noOrcaSessionYet: 'No Orca session yet — send a first message to create it.',
+      closeBtn: 'Close'
     }
   };
 
@@ -960,7 +1020,8 @@
       });
   }
 
-  function showToast(text) {
+  // ms 不传是 3 秒；要让人看清的一长串（会话 ID、失败原因）由调用方给长一点
+  function showToast(text, ms) {
     try {
       var el = document.createElement('div');
       el.setAttribute('role', 'status');
@@ -973,7 +1034,7 @@
       document.body.appendChild(el);
       setTimeout(function () {
         el.remove();
-      }, 3000);
+      }, ms || 3000);
     } catch {
       /* 没有 body 就算了 */
     }
@@ -1530,7 +1591,8 @@
     var SESSION_API = '/typwriter/api/orca-session/';
     // 上限：没有它，一旦请求挂住，画布的「发送」就永远转圈，界面无法自解释。
     // prompt 例外给 45s：它要等 Orca 把整轮提示词排进会话。
-    var TIMEOUT_MS = { prompt: 45000 };
+    // revertTurn 同样给 45s：它要把这一轮改过的文件逐个写回磁盘。
+    var TIMEOUT_MS = { prompt: 45000, revertTurn: 45000 };
     var DEFAULT_TIMEOUT_MS = 20000;
 
     function sessionCall(endpoint, body) {
@@ -1663,20 +1725,990 @@
       page: function (sessionId, maxMessages) {
         return sessionCall('page', { sessionId: sessionId, maxMessages: maxMessages || 200 });
       },
+      // 下面三个只做转发，结果原样交还调用方；当前代理的名字顺带记下来（见 setActiveAgent）
       modelCatalog: function () {
-        return sessionCall('modelCatalog', {});
+        var askedAt = Date.now();
+        return sessionCall('modelCatalog', {}).then(function (catalog) {
+          rememberCatalog(catalog, askedAt);
+          return catalog;
+        });
       },
       selectModel: function (sessionId, selection) {
-        return sessionCall('selectModel', Object.assign({ sessionId: sessionId }, selection || {}));
+        // 记下这次选的代理：宿主随后广播的 orca:agent-changed 如果就是它，那是回声，不用再切一遍
+        var picked = selection && selection.provider ? String(selection.provider) : '';
+        if (picked) {
+          lastSelectProvider = picked;
+          lastSelectAt = Date.now();
+        }
+        return sessionCall('selectModel', Object.assign({ sessionId: sessionId }, selection || {})).then(function (result) {
+          if (result && result.selected && result.selected.provider) {
+            setActiveAgent(result.selected.provider, result.newAgent);
+          }
+          return result;
+        });
+      },
+      // 最近一轮 AI 改了哪些文件；撤销；把这个会话在 Orca 侧栏里打开并取它的 Orca 会话 ID。
+      // 宿主比界面旧时这三个通道不存在，sessionCall 抛出的 Error 由调用方兜住。
+      turnDiff: function (sessionId) {
+        return sessionCall('turnDiff', { sessionId: sessionId });
+      },
+      revertTurn: function (sessionId, turnId) {
+        return sessionCall('revertTurn', { sessionId: sessionId, turnId: turnId });
+      },
+      openInOrca: function (sessionId) {
+        return sessionCall('openInOrca', { sessionId: sessionId });
       },
       follow: follow
     };
   })();
 
+  // ================= 代理切换 / 本轮 Diff：AGENT 面板的外挂界面 =================
+  // 写作台的面板标题读 window.__TYPWRITER_ACTIVE_AGENT_NAME__（代理的显示名），它只在这里写：
+  // 模型目录解析、切换模型、宿主广播三条路都汇到 setActiveAgent。
+  // 界面不改 Svelte 的节点：代理切换胶囊只是往 AGENT 面板的 header 里插一个自己的节点，其余都是 body 下的浮层；
+  // 宿主没有对应通道时（turnDiff 等）这些入口自己收场，写作台本身不受影响。
+  var agentGroups = []; // modelCatalog 的 groups：[{ id, name, models }]
+  var agentLoaded = false; // 目录拿到过（空数组也算）
+  var agentLoading = false;
+  var agentRetryAt = 0; // 上次拿目录失败后，这个时刻之前不再重试
+  var agentProvider = ''; // 当前代理的 provider
+  var agentName = ''; // 当前代理的显示名
+  var lastSelectProvider = ''; // 最近一次 selectModel 选的代理：宿主随后的同名广播是回声，不必再切一遍
+  var lastSelectAt = 0;
+  var agentPill = null;
+  var agentPillMode = ''; // 'header'：插在面板 header 里；'float'：认不出面板结构时浮在面板角上的兜底
+  var agentPillFrame = 0;
+  var agentPillCollapsed = false;
+  var agentWatch = null;
+  var agentResizeObs = null;
+  var agentResizeTarget = null;
+  var turnDiff = null; // 最近一轮：{ sessionId, turnId, files: [...] }
+  var diffBar = null;
+  var diffModal = null;
+  var diffModalRender = null;
+  var reverting = false;
+  var DIFF_LINE_CAP = 4000; // 一个文件最多画这么多行，再多的折成一行提示
+
+  var UI_STYLE = [
+    // ---- 代理切换胶囊：配色跟着写作台的主题走（它的 light-dark 变量 + 系统色兜底） ----
+    '.twag{display:inline-flex;align-items:center;gap:4px;flex:0 0 auto;min-width:0;vertical-align:middle;',
+    'font:12px/1.3 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--color-surface-950-50,CanvasText)}',
+    '.twag-select{appearance:none;-webkit-appearance:none;box-sizing:border-box;height:26px;min-width:0;max-width:150px;margin:0;',
+    'padding:0 20px 0 8px;border:1px solid var(--color-surface-300-700,ButtonBorder);border-radius:999px;',
+    'background:var(--color-surface-50-950,Canvas) url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 10 10%22%3E%3Cpath d=%22M2 3.5l3 3 3-3%22 fill=%22none%22 stroke=%22%23808888%22 stroke-width=%221.4%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E%3C/svg%3E") no-repeat right 6px center/10px;',
+    'color:inherit;font:inherit;white-space:nowrap;text-overflow:ellipsis;cursor:pointer;outline:none}',
+    '.twag-select:hover:not(:disabled){border-color:Highlight}',
+    '.twag-select:focus-visible{box-shadow:0 0 0 2px Highlight}',
+    '.twag-btn{box-sizing:border-box;flex:0 0 auto;display:inline-grid;place-items:center;width:26px;height:26px;margin:0;padding:0;',
+    'border:1px solid var(--color-surface-300-700,ButtonBorder);border-radius:999px;background:var(--color-surface-50-950,Canvas);',
+    'color:inherit;font:600 13px/1 system-ui,sans-serif;cursor:pointer;opacity:.8}',
+    '.twag-btn:hover{opacity:1;background:color-mix(in srgb,CanvasText 9%,transparent)}',
+    '.twag-btn:focus-visible{outline:2px solid Highlight;outline-offset:1px}',
+    '.twag-toggle{display:none}',
+    '.twag-float{position:fixed;z-index:2147483000;padding:3px;border-radius:999px;',
+    'background:var(--color-surface-100-900,Canvas);border:1px solid var(--color-surface-300-700,ButtonBorder);',
+    'box-shadow:0 4px 16px rgba(0,0,0,.18)}',
+    '.twag-float .twag-toggle{display:inline-grid}',
+    '.twag-compact .twag-select{width:28px;max-width:28px;padding:0;background-position:center;color:transparent}',
+    '.twag-compact .twag-btn,.twag-noinfo .twag-info{display:none}',
+    '.twag-float.twag-compact .twag-toggle{display:inline-grid}',
+    // ---- 本轮 Diff 条 ----
+    '.twdiff-bar{position:fixed;right:18px;bottom:44px;z-index:2147483000;display:flex;align-items:center;gap:8px;box-sizing:border-box;',
+    'max-width:min(440px,calc(100vw - 36px));padding:8px 8px 8px 14px;border-radius:10px;',
+    'border:1px solid var(--color-surface-300-700,ButtonBorder);background:var(--color-surface-50-950,Canvas);',
+    'color:var(--color-surface-950-50,CanvasText);box-shadow:0 8px 28px rgba(0,0,0,.22);',
+    'font:12px/1.4 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}',
+    '.twdiff-text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.twdiff-btn{flex:0 0 auto;font:inherit;font-weight:600;padding:4px 10px;border-radius:7px;cursor:pointer;white-space:nowrap;',
+    'border:1px solid var(--color-surface-300-700,ButtonBorder);background:var(--color-surface-100-900,ButtonFace);color:inherit}',
+    '.twdiff-btn:hover:not(:disabled){filter:brightness(.96)}',
+    '.twdiff-btn:disabled{opacity:.5;cursor:default}',
+    '.twdiff-btn.danger{color:light-dark(#c2410c,#fb923c)}',
+    '.twdiff-btn.danger:hover:not(:disabled){background:light-dark(rgba(194,65,12,.1),rgba(251,146,60,.14));filter:none}',
+    '.twdiff-x{flex:0 0 auto;border:0;background:transparent;color:inherit;font:inherit;font-size:14px;line-height:1;',
+    'padding:4px 6px;border-radius:6px;cursor:pointer;opacity:.6}',
+    '.twdiff-x:hover{opacity:1;background:color-mix(in srgb,CanvasText 10%,transparent)}',
+    // ---- Diff 弹窗 ----
+    '.twdiff-backdrop{position:fixed;inset:0;z-index:2147483001;display:flex;align-items:center;justify-content:center;',
+    'background:rgba(8,10,14,.5);font:13px/1.5 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;',
+    'color:var(--color-surface-950-50,CanvasText)}',
+    '.twdiff-panel{display:flex;flex-direction:column;width:min(960px,calc(100vw - 48px));max-height:84vh;',
+    'background:var(--color-surface-50-950,Canvas);border:1px solid var(--color-surface-300-700,ButtonBorder);border-radius:12px;',
+    'box-shadow:0 24px 70px rgba(0,0,0,.45);overflow:hidden}',
+    '.twdiff-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--color-surface-300-700,ButtonBorder);flex:0 0 auto}',
+    '.twdiff-title{flex:1 1 auto;min-width:0;font-weight:600;font-size:14px}',
+    '.twdiff-head .twdiff-x{font-size:15px}',
+    '.twdiff-body{flex:1 1 auto;min-height:0;overflow:auto;padding:6px 0 12px}',
+    '.twdiff-note{padding:24px 16px;text-align:center;opacity:.65}',
+    '.twdiff-file{margin:8px 14px 0;border:1px solid var(--color-surface-300-700,ButtonBorder);border-radius:8px;overflow:hidden}',
+    '.twdiff-fhead{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--color-surface-100-900,ButtonFace);',
+    'font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}',
+    '.twdiff-status{flex:0 0 auto;min-width:18px;text-align:center;font-weight:700;border-radius:4px;padding:0 4px;',
+    'background:color-mix(in srgb,Highlight 18%,transparent)}',
+    '.twdiff-path{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.twdiff-stat{flex:0 0 auto;white-space:nowrap}',
+    '.tw-add{color:light-dark(#15803d,#4ade80);font-weight:600}',
+    '.tw-del{color:light-dark(#b91c1c,#f87171);font-weight:600}',
+    '.twdiff-pre{margin:0;max-height:46vh;overflow:auto;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}',
+    '.tw-l{display:block;min-height:1.55em;padding:0 10px;white-space:pre}',
+    '.tw-l.a{background:light-dark(rgba(21,128,61,.12),rgba(74,222,128,.14))}',
+    '.tw-l.d{background:light-dark(rgba(185,28,28,.1),rgba(248,113,113,.13))}',
+    '.tw-l.c{opacity:.85}',
+    '.tw-l.h,.tw-l.m{opacity:.6}'
+  ].join('');
+
+  function ensureUiStyle() {
+    if (document.getElementById('tw-ui-style')) return;
+    var style = document.createElement('style');
+    style.id = 'tw-ui-style';
+    style.textContent = UI_STYLE;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function infoIcon() {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '13');
+    svg.setAttribute('height', '13');
+    svg.setAttribute('aria-hidden', 'true');
+    var circle = document.createElementNS(ns, 'circle');
+    circle.setAttribute('cx', '8');
+    circle.setAttribute('cy', '8');
+    circle.setAttribute('r', '6.2');
+    var stem = document.createElementNS(ns, 'path');
+    stem.setAttribute('d', 'M8 7.4v3.4M8 5.1v.1');
+    [circle, stem].forEach(function (part) {
+      part.setAttribute('fill', 'none');
+      part.setAttribute('stroke', 'currentColor');
+      part.setAttribute('stroke-width', '1.3');
+      part.setAttribute('stroke-linecap', 'round');
+      svg.appendChild(part);
+    });
+    return svg;
+  }
+
+  function currentChatId() {
+    var ses = window.__TYPWRITER_AGENT_SESSION__;
+    return ses && typeof ses.chat === 'string' && ses.chat ? ses.chat : null;
+  }
+
+  function agentNameOf(provider, hint) {
+    if (hint) return String(hint);
+    for (var i = 0; i < agentGroups.length; i++) {
+      if (agentGroups[i] && agentGroups[i].id === provider) return agentGroups[i].name || provider;
+    }
+    return provider || 'Orca Agent';
+  }
+
+  /** 记住当前代理：写全局显示名（面板标题读它），面板里的胶囊跟着换 */
+  function setActiveAgent(provider, hint) {
+    if (provider) agentProvider = String(provider);
+    agentName = agentNameOf(agentProvider, hint);
+    window.__TYPWRITER_ACTIVE_AGENT_NAME__ = agentName;
+    // 面板标题的派生值只在 ry.name 变化时重算，所以这里替写作台把名字推进去；写不进去就等下一次 state 事件
+    var ses = window.__TYPWRITER_AGENT_SESSION__;
+    if (ses && ses.agent === 'dsh' && ses.name !== agentName) {
+      try {
+        ses.name = agentName;
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    refreshAgentPill();
+  }
+
+  /** modelCatalog 的结果：分组留给下拉框；「当前代理」只在这次请求不比最近一次切换旧的时候才认 */
+  function rememberCatalog(catalog, askedAt) {
+    agentLoaded = true;
+    if (catalog && Array.isArray(catalog.groups) && catalog.groups.length) agentGroups = catalog.groups;
+    else if (catalog && Array.isArray(catalog.agents)) agentGroups = catalog.agents;
+    if (catalog && catalog.default && catalog.default.provider && askedAt >= lastSelectAt) {
+      setActiveAgent(catalog.default.provider);
+    }
+  }
+
+  /** 胶囊要列代理时才去拿目录：拿过一次就不再拿，失败 30s 内不重试（每次都是一串 orca CLI） */
+  function loadAgentCatalog() {
+    if (agentLoaded || agentLoading || Date.now() < agentRetryAt || !window.texpileSession) return;
+    agentLoading = true;
+    window.texpileSession.modelCatalog().then(
+      function () {
+        agentLoading = false;
+      },
+      function () {
+        agentLoading = false;
+        agentRetryAt = Date.now() + 30000;
+      }
+    );
+  }
+
+  // 宿主没有这个通道 = 界面比宿主新：和 invoke 里一样，把原因和办法说清楚
+  function sessionErrorText(x) {
+    var msg = String((x && x.message) || x);
+    if (/unknown session action|未实现的通道|revertTurn unavailable|openInOrca unavailable/i.test(msg)) return tr('hostNeedsRestart');
+    return msg;
+  }
+
+  function copyText(text) {
+    var modern =
+      navigator.clipboard && navigator.clipboard.writeText
+        ? navigator.clipboard.writeText(text)
+        : Promise.reject(new Error('no clipboard api'));
+    // 嵌入式浏览器里 Clipboard API 可能被拒：退到 execCommand
+    return modern.catch(function () {
+      return new Promise(function (resolve, reject) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (e) {
+          ok = false;
+        }
+        ta.remove();
+        if (ok) resolve();
+        else reject(new Error('copy failed'));
+      });
+    });
+  }
+
+  /** 「查看 Orca 会话 ID」：把这个会话在 Orca 侧栏里打开，ID 复制到剪贴板并提示出来 */
+  function showOrcaSession() {
+    var chat = currentChatId();
+    var call = chat ? window.texpileSession.openInOrca(chat) : Promise.resolve(null);
+    call.then(
+      function (res) {
+        var id = res && res.ok !== false ? res.orcaSessionId || res.sessionId || null : null;
+        if (res && res.ok === false && res.error) {
+          showToast(sessionErrorText(res.error), 6000);
+          return;
+        }
+        if (!id) {
+          showToast(tr('noOrcaSessionYet'), 5000);
+          return;
+        }
+        copyText(String(id)).then(
+          function () {
+            showToast(tr('copiedOrcaId', { id: id }), 7000);
+          },
+          function () {
+            // 复制不了就直接把 ID 摆出来
+            showToast(tr('openInOrcaBtn') + ': ' + id, 7000);
+          }
+        );
+      },
+      function (err) {
+        showToast(sessionErrorText(err), 6000);
+      }
+    );
+  }
+
+  /** 切代理。先交给写作台（Svelte 状态、历史、新会话都由它收尾）；它没接住再直接走会话桥 */
+  function switchAgent(provider) {
+    if (!provider || !window.texpileSession) return;
+    var ev = null;
+    try {
+      ev = new CustomEvent('typwriter:external-select-agent', { detail: { provider: provider } });
+      window.dispatchEvent(ev);
+    } catch (e) {
+      /* 写作台没接住就走下面的直连 */
+    }
+    if (ev && ev.__twHandled) return;
+    // model 给 null = 用新代理自己的默认模型；思考强度不动（undefined）
+    window.texpileSession
+      .selectModel(currentChatId(), { provider: provider, model: null, reasoningEffort: undefined })
+      .then(function (result) {
+        window.dispatchEvent(new CustomEvent('typwriter:agent-selected', { detail: result || {} }));
+        var ses = window.__TYPWRITER_AGENT_SESSION__;
+        if (result && result.switchedAgentOnLiveSession && result.nextSessionId && ses && typeof ses.openChat === 'function') {
+          return ses.openChat(result.nextSessionId);
+        }
+        return undefined;
+      })
+      .catch(function (e) {
+        showToast(sessionErrorText(e), 5000);
+      })
+      .then(function () {
+        refreshAgentPill();
+      });
+  }
+
+  function buildAgentPill() {
+    ensureUiStyle();
+    var pill = pickEl('div', 'twag');
+    pill.setAttribute('data-typwriter-agent-pill', '');
+    var select = document.createElement('select');
+    select.className = 'twag-select';
+    select.addEventListener('change', function () {
+      var picked = select.value;
+      // 结果回来之前先回到当前值：没切成就不会停在哪一项上
+      refreshAgentPill();
+      switchAgent(picked);
+    });
+    var info = pickEl('button', 'twag-btn twag-info');
+    info.type = 'button';
+    info.appendChild(infoIcon());
+    info.addEventListener('click', showOrcaSession);
+    var toggle = pickEl('button', 'twag-btn twag-toggle', '–');
+    toggle.type = 'button';
+    toggle.addEventListener('click', function () {
+      agentPillCollapsed = !agentPillCollapsed;
+      toggle.textContent = agentPillCollapsed ? '+' : '–';
+      refreshAgentPill();
+    });
+    pill.appendChild(select);
+    pill.appendChild(info);
+    pill.appendChild(toggle);
+    return pill;
+  }
+
+  /** 下拉框的选项和当前项。选项只在名单变了的时候重建（原生菜单开着的时候重建会把它关掉） */
+  function refreshAgentPill() {
+    var pill = agentPill;
+    if (!pill) return;
+    var select = pill.firstChild;
+    var list = [];
+    var known = false;
+    var sig = '';
+    var i;
+    for (i = 0; i < agentGroups.length; i++) {
+      var g = agentGroups[i];
+      if (!g || !g.id) continue;
+      list.push({ id: String(g.id), name: String(g.name || g.id) });
+      if (String(g.id) === agentProvider) known = true;
+    }
+    // 当前代理还不在目录里（目录没到，或它不在已安装列表）：放一个不可选的占位，下拉框不至于空着
+    if (!known && (agentProvider || agentName)) {
+      list.unshift({ id: agentProvider || '__current', name: agentName || tr('agentQuickSwitchLabel'), placeholder: true });
+    }
+    for (i = 0; i < list.length; i++) sig += list[i].id + '=' + list[i].name + ';';
+    if (select.__twSig !== sig) {
+      select.textContent = '';
+      for (i = 0; i < list.length; i++) {
+        var option = document.createElement('option');
+        option.value = list[i].id;
+        option.textContent = list[i].name;
+        if (list[i].placeholder) option.disabled = true;
+        select.appendChild(option);
+      }
+      select.__twSig = sig;
+    }
+    select.value = known ? agentProvider : agentProvider || '__current';
+    var switchable = 0;
+    for (i = 0; i < list.length; i++) {
+      if (!list[i].placeholder) switchable++;
+    }
+    // 只有一个代理时没什么可切的：下拉框收起来，只留「会话信息」
+    pill.__twSelectable = switchable > 1;
+    select.hidden = !pill.__twSelectable;
+    select.title = tr('agentQuickSwitchLabel');
+    select.setAttribute('aria-label', tr('agentQuickSwitchLabel'));
+    var info = pill.children[1];
+    info.title = tr('openInOrcaBtn');
+    info.setAttribute('aria-label', tr('openInOrcaBtn'));
+    pill.children[2].title = tr('agentQuickSwitchLabel');
+    pill.children[2].setAttribute('aria-label', tr('agentQuickSwitchLabel'));
+    placeAgentPill();
+  }
+
+  /** 胶囊在 header 里占多宽：标题至少留 84px，放不下就把下拉框收成一个图标 */
+  function placeAgentPill() {
+    var pill = agentPill;
+    if (!pill) return;
+    var select = pill.firstChild;
+    var compact = false;
+    var showInfo = true;
+    if (agentPillMode === 'float') {
+      compact = agentPillCollapsed;
+      showInfo = !compact;
+      select.style.maxWidth = '';
+    } else if (pill.parentNode) {
+      var header = pill.parentNode;
+      var kids = header.children;
+      var fixed = 0;
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        // 第一个子节点是图标，按钮各占一块；标题块是 flex-1，宽度本来就是「剩下的」，不算
+        if (k !== pill && (i === 0 || k.tagName === 'BUTTON')) fixed += k.getBoundingClientRect().width;
+      }
+      var cs = getComputedStyle(header);
+      var avail =
+        header.clientWidth -
+        (parseFloat(cs.paddingLeft) || 0) -
+        (parseFloat(cs.paddingRight) || 0) -
+        fixed -
+        (parseFloat(cs.columnGap) || 8) * (kids.length - 1) -
+        84;
+      if (!pill.__twSelectable) {
+        // 只剩信息按钮
+        compact = avail < 30;
+        select.style.maxWidth = '';
+      } else if (avail < 32) {
+        compact = true;
+        showInfo = false;
+        select.style.maxWidth = '28px';
+      } else if (avail < 96) {
+        showInfo = false;
+        select.style.maxWidth = Math.min(150, avail) + 'px';
+      } else {
+        select.style.maxWidth = Math.min(150, avail - 30) + 'px';
+      }
+    }
+    pill.classList.toggle('twag-compact', compact);
+    pill.classList.toggle('twag-noinfo', !showInfo && !compact);
+    // 浮着的胶囊收起来之后还剩展开按钮；header 里的既没下拉框又放不下信息按钮就整块不占位
+    pill.style.display = pill.__twSelectable || showInfo || agentPillMode === 'float' ? '' : 'none';
+  }
+
+  function unwatchHeaderSize() {
+    if (agentResizeTarget && agentResizeObs) agentResizeObs.unobserve(agentResizeTarget);
+    agentResizeTarget = null;
+  }
+
+  /** 面板被拖宽/拖窄时 header 的子节点不变、没有 DOM 变更可听，只能盯它的尺寸 */
+  function watchHeaderSize(header) {
+    if (typeof ResizeObserver !== 'function') return;
+    if (!agentResizeObs) {
+      agentResizeObs = new ResizeObserver(function () {
+        placeAgentPill();
+        dockDiffBar();
+      });
+    }
+    if (agentResizeTarget !== header) {
+      unwatchHeaderSize();
+      agentResizeTarget = header;
+      agentResizeObs.observe(header);
+    }
+  }
+
+  /**
+   * AGENT 面板的输入框是页面上唯一的 textarea[aria-autocomplete="list"]（与界面语言无关）。
+   * 面板在：胶囊挂进去；面板关：header 里的胶囊跟着 header 一起没了，浮着的那个自己收。
+   */
+  function syncAgentPill() {
+    try {
+      var ta = document.querySelector('textarea[aria-autocomplete="list"]');
+      var pill = agentPill;
+      var alive = Boolean(pill && pill.isConnected);
+      if (!ta) {
+        if (alive && agentPillMode === 'float') pill.remove();
+        agentPill = null;
+        agentPillMode = '';
+        unwatchHeaderSize();
+        return;
+      }
+      if (!alive) agentPill = pill = buildAgentPill();
+      var aside = ta.closest ? ta.closest('aside') : null;
+      var header = aside && aside.querySelector ? aside.querySelector(':scope > header') || aside.querySelector('header') : null;
+      if (header) {
+        if (pill.parentNode !== header) {
+          // 插在关闭按钮前：Svelte 只往自己的锚点前插节点，而那些锚点都在关闭按钮之前，撞不上
+          var buttons = header.querySelectorAll(':scope > button');
+          header.insertBefore(pill, buttons.length ? buttons[buttons.length - 1] : null);
+        }
+        if (agentPillMode !== 'header') {
+          agentPillMode = 'header';
+          pill.classList.remove('twag-float');
+          pill.style.top = '';
+          pill.style.right = '';
+        }
+        watchHeaderSize(header);
+      } else {
+        // 兜底：认不出面板结构（没有 aside > header），就在面板右上角浮一个，可以收成一个图标
+        if (agentPillMode !== 'float') {
+          agentPillMode = 'float';
+          pill.classList.add('twag-float');
+          unwatchHeaderSize();
+        }
+        if (pill.parentNode !== document.body) document.body.appendChild(pill);
+        var box = (aside || ta).getBoundingClientRect();
+        pill.style.top = Math.max(8, box.top + 8) + 'px';
+        pill.style.right = Math.max(8, window.innerWidth - box.right + 12) + 'px';
+      }
+      refreshAgentPill();
+      loadAgentCatalog();
+      dockDiffBar();
+    } catch (e) {
+      /* 界面画不出来不影响切换本身 */
+    }
+  }
+
+  function scheduleAgentPillSync() {
+    if (agentPillFrame) return;
+    // 合并到下一帧：聊天流式输出时 DOM 每帧都在变，不能每变一次就量一遍
+    agentPillFrame = window.requestAnimationFrame ? window.requestAnimationFrame(syncAgentPill) : setTimeout(syncAgentPill, 50);
+  }
+
+  function watchAgentPanel() {
+    if (agentWatch) return;
+    agentWatch = typeof MutationObserver === 'function' ? new MutationObserver(scheduleAgentPillSync) : null;
+    if (agentWatch) agentWatch.observe(document.documentElement, { childList: true, subtree: true });
+    else setInterval(syncAgentPill, 1500); // 没有 MutationObserver 就退到轮询
+    window.addEventListener('resize', function () {
+      scheduleAgentPillSync();
+      dockDiffBar();
+    });
+    syncAgentPill();
+  }
+
+  // ---- 本轮 Diff ----
+  /** 宿主的 diff 可能直接给，也可能包在 { diff } 里（turnDiff 接口的信封）；统一成 { sessionId, turnId, files } */
+  function normalizeTurnDiff(x) {
+    var d = x && typeof x === 'object' ? (Array.isArray(x.files) ? x : x.diff) : null;
+    if (!d || typeof d !== 'object' || !Array.isArray(d.files) || !d.files.length) return null;
+    return d;
+  }
+
+  function firstNum(f, a, b, c) {
+    for (var i = 1; i < arguments.length; i++) {
+      var v = f[arguments[i]];
+      if (typeof v === 'number' && isFinite(v)) return v;
+    }
+    return 0;
+  }
+
+  function fileLabel(f) {
+    return String((f && (f.relPath || f.path || f.file || f.name)) || '?');
+  }
+
+  function statusLetter(s) {
+    s = String(s || '').toLowerCase();
+    if (/^(m|modif|chang|updat|edit)/.test(s)) return 'M';
+    if (/^(a|add|new|creat)/.test(s)) return 'A';
+    if (/^(d|del|remov)/.test(s)) return 'D';
+    if (/^(r|renam|mov|cop)/.test(s)) return 'R';
+    return '·';
+  }
+
+  function classifyLine(line) {
+    var c = line.charAt(0);
+    if (c === '@') return 'h';
+    if (c === '+') return line.indexOf('+++') === 0 ? 'm' : 'a';
+    if (c === '-') return line.indexOf('---') === 0 ? 'm' : 'd';
+    if (line.indexOf('diff ') === 0 || line.indexOf('index ') === 0 || c === '\\') return 'm';
+    return 'c';
+  }
+
+  /** 结果是 [类型, 文本]：a 加、d 删、h 块头、m 文件头之类的元信息、c 上下文 */
+  function linesFromText(text) {
+    var out = [];
+    var parts = String(text).split(/\r?\n/);
+    for (var i = 0; i < parts.length; i++) {
+      var line = parts[i];
+      if (!line && i === parts.length - 1) continue; // 结尾换行切出来的空行
+      var kind = classifyLine(line);
+      out.push([kind, kind === 'a' || kind === 'd' ? line.slice(1) : line]);
+    }
+    return out;
+  }
+
+  /** 行数组：带 +/- 前缀的字符串，或 { type: add|del|context, text } 一类的对象（键名认得宽松些） */
+  function linesFromObjects(list, out) {
+    for (var i = 0; i < list.length; i++) {
+      var o = list[i];
+      if (typeof o === 'string') {
+        var k = classifyLine(o);
+        out.push([k, k === 'a' || k === 'd' ? o.slice(1) : o]);
+        continue;
+      }
+      if (!o || typeof o !== 'object') continue;
+      if (o.header) out.push(['h', String(o.header)]);
+      if (Array.isArray(o.lines) || Array.isArray(o.changes)) {
+        linesFromObjects(o.lines || o.changes, out);
+        continue;
+      }
+      var raw = o.text != null ? o.text : o.line != null ? o.line : o.content != null ? o.content : o.value;
+      if (raw == null) continue;
+      var text = String(raw);
+      var kind = String(o.type || o.kind || o.op || o.change || '').toLowerCase();
+      var k2 = /^(add|insert|\+)/.test(kind) ? 'a' : /^(del|remov|-)/.test(kind) ? 'd' : /^hunk/.test(kind) ? 'h' : '';
+      if (!k2) k2 = classifyLine(text);
+      out.push([k2, (k2 === 'a' || k2 === 'd') && /^[+-]/.test(text) ? text.slice(1) : text]);
+    }
+    return out;
+  }
+
+  function linesAll(text, kind) {
+    var parts = String(text).split('\n');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) out.push([kind, parts[i]]);
+    return out;
+  }
+
+  function lcsLines(a, b, head, endA, endB) {
+    var n = endA - head;
+    var m = endB - head;
+    var w = m + 1;
+    var table = new Uint16Array((n + 1) * w);
+    for (var i = n - 1; i >= 0; i--) {
+      for (var j = m - 1; j >= 0; j--) {
+        table[i * w + j] =
+          a[head + i] === b[head + j]
+            ? table[(i + 1) * w + j + 1] + 1
+            : Math.max(table[(i + 1) * w + j], table[i * w + j + 1]);
+      }
+    }
+    var out = [];
+    var x = 0;
+    var y = 0;
+    while (x < n && y < m) {
+      if (a[head + x] === b[head + y]) {
+        out.push(['c', a[head + x]]);
+        x++;
+        y++;
+      } else if (table[(x + 1) * w + y] >= table[x * w + y + 1]) {
+        out.push(['d', a[head + x]]);
+        x++;
+      } else {
+        out.push(['a', b[head + y]]);
+        y++;
+      }
+    }
+    while (x < n) {
+      out.push(['d', a[head + x]]);
+      x++;
+    }
+    while (y < m) {
+      out.push(['a', b[head + y]]);
+      y++;
+    }
+    return out;
+  }
+
+  /** 只有前后全文时的逐行对比：掐掉公共的头尾，中间做 LCS；中间太大就不对齐，整段删 + 整段加 */
+  function diffTexts(before, after) {
+    var a = before.split('\n');
+    var b = after.split('\n');
+    var head = 0;
+    var endA = a.length;
+    var endB = b.length;
+    while (head < endA && head < endB && a[head] === b[head]) head++;
+    while (endA > head && endB > head && a[endA - 1] === b[endB - 1]) {
+      endA--;
+      endB--;
+    }
+    var out = [];
+    var i;
+    for (i = 0; i < head; i++) out.push(['c', a[i]]);
+    if ((endA - head) * (endB - head) > 1500000) {
+      for (i = head; i < endA; i++) out.push(['d', a[i]]);
+      for (i = head; i < endB; i++) out.push(['a', b[i]]);
+    } else {
+      out = out.concat(lcsLines(a, b, head, endA, endB));
+    }
+    for (i = 0; i < a.length - endA; i++) out.push(['c', a[endA + i]]);
+    return out;
+  }
+
+  /** 文件的逐行内容：unified diff 字符串 / 行数组 / 前后全文，哪种给了就用哪种 */
+  function diffSourceOf(f) {
+    return f.diffPreview != null ? f.diffPreview : f.diff != null ? f.diff : f.patch != null ? f.patch : f.unifiedDiff != null ? f.unifiedDiff : f.hunks != null ? f.hunks : f.lines;
+  }
+
+  /** 有没有可画的逐行内容（只看字段在不在，不真去算 diff） */
+  function hasLineSource(f) {
+    var raw = diffSourceOf(f);
+    if (typeof raw === 'string') return raw.length > 0;
+    if (raw && typeof raw === 'object') return true;
+    return typeof f.before === 'string' || typeof f.after === 'string' || typeof f.oldText === 'string' || typeof f.newText === 'string';
+  }
+
+  function linesOfFile(f) {
+    var raw = diffSourceOf(f);
+    if (typeof raw === 'string') return raw ? linesFromText(raw) : [];
+    if (raw && typeof raw === 'object') {
+      return linesFromObjects(Array.isArray(raw) ? raw : Array.isArray(raw.lines) ? raw.lines : Array.isArray(raw.hunks) ? raw.hunks : [], []);
+    }
+    var before = f.before != null ? f.before : f.oldText != null ? f.oldText : f.old;
+    var after = f.after != null ? f.after : f.newText != null ? f.newText : f.new;
+    if (typeof after === 'string') return typeof before === 'string' ? diffTexts(before, after) : linesAll(after, 'a');
+    if (typeof before === 'string') return linesAll(before, 'd');
+    return [];
+  }
+
+  function diffPre(lines) {
+    var pre = pickEl('pre', 'twdiff-pre');
+    var n = Math.min(lines.length, DIFF_LINE_CAP);
+    for (var i = 0; i < n; i++) {
+      var k = lines[i][0];
+      var prefix = k === 'a' ? '+ ' : k === 'd' ? '- ' : '';
+      pre.appendChild(pickEl('span', 'tw-l ' + k, prefix + lines[i][1]));
+    }
+    if (lines.length > n) pre.appendChild(pickEl('span', 'tw-l m', '… +' + (lines.length - n)));
+    return pre;
+  }
+
+  function diffFileSection(f) {
+    var box = pickEl('div', 'twdiff-file');
+    var head = pickEl('div', 'twdiff-fhead');
+    var badge = pickEl('span', 'twdiff-status', statusLetter(f.status));
+    badge.title = String(f.status || '');
+    var path = pickEl('span', 'twdiff-path', fileLabel(f));
+    path.title = fileLabel(f);
+    var stat = pickEl('span', 'twdiff-stat');
+    stat.appendChild(pickEl('span', 'tw-add', '+' + firstNum(f, 'addedLines', 'added', 'additions', 'insertions', 'plus')));
+    stat.appendChild(document.createTextNode(' '));
+    stat.appendChild(pickEl('span', 'tw-del', '-' + firstNum(f, 'removedLines', 'removed', 'deletions', 'linesRemoved', 'minus')));
+    head.appendChild(badge);
+    head.appendChild(path);
+    head.appendChild(stat);
+    box.appendChild(head);
+    var lines = linesOfFile(f);
+    if (lines.length) box.appendChild(diffPre(lines));
+    return box;
+  }
+
+  function ensureDiffBar() {
+    if (diffBar && diffBar.isConnected) return diffBar;
+    ensureUiStyle();
+    var bar = pickEl('div', 'twdiff-bar');
+    bar.id = 'typwriter-turn-diff-bar';
+    bar.setAttribute('role', 'status');
+    bar.appendChild(pickEl('span', 'twdiff-text'));
+    var view = pickEl('button', 'twdiff-btn', tr('viewDiff'));
+    view.type = 'button';
+    view.addEventListener('click', openDiffModal);
+    var revert = pickEl('button', 'twdiff-btn danger', tr('revertTurn'));
+    revert.type = 'button';
+    revert.addEventListener('click', revertCurrentTurn);
+    var close = pickEl('button', 'twdiff-x', '✕');
+    close.type = 'button';
+    close.title = tr('closeBtn');
+    close.setAttribute('aria-label', tr('closeBtn'));
+    close.addEventListener('click', dismissTurnDiff);
+    bar.appendChild(view);
+    bar.appendChild(revert);
+    bar.appendChild(close);
+    document.body.appendChild(bar);
+    diffBar = bar;
+    return bar;
+  }
+
+  /** AGENT 面板开着时，条子停到面板左边的编辑区右下角——别盖住输入框和发送按钮 */
+  function dockDiffBar() {
+    var bar = diffBar;
+    if (!bar || !bar.isConnected) return;
+    try {
+      var ta = document.querySelector('textarea[aria-autocomplete="list"]');
+      var panel = ta && ta.closest ? ta.closest('aside') : null;
+      var rect = panel ? panel.getBoundingClientRect() : null;
+      if (rect && rect.width > 0 && rect.left > 360) {
+        bar.style.right = Math.max(18, window.innerWidth - rect.left + 12) + 'px';
+        bar.style.maxWidth = Math.min(440, rect.left - 30) + 'px';
+      } else {
+        bar.style.right = '';
+        bar.style.maxWidth = '';
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function renderTurnDiffBar() {
+    var d = turnDiff;
+    if (!d || !document.body) return;
+    var added = 0;
+    var removed = 0;
+    for (var i = 0; i < d.files.length; i++) {
+      added += firstNum(d.files[i], 'addedLines', 'added', 'additions', 'insertions', 'plus');
+      removed += firstNum(d.files[i], 'removedLines', 'removed', 'deletions', 'linesRemoved', 'minus');
+    }
+    var bar = ensureDiffBar();
+    var text = tr('turnDiffSummary', { files: d.files.length, added: added, removed: removed });
+    bar.firstChild.textContent = text;
+    bar.firstChild.title = text;
+    var btn = bar.children[2];
+    btn.disabled = reverting;
+    btn.textContent = tr('revertTurn');
+    dockDiffBar();
+  }
+
+  function dismissTurnDiff() {
+    turnDiff = null;
+    closeDiffModal();
+    if (diffBar) {
+      diffBar.remove();
+      diffBar = null;
+    }
+  }
+
+  /** 撤销最近一轮。事件里没带 turnId 时现取一次 turnDiff（也把逐行内容补全） */
+  function revertCurrentTurn() {
+    var d = turnDiff;
+    if (!d || reverting || !window.texpileSession) return;
+    reverting = true;
+    var btn = diffBar && diffBar.children[2];
+    if (btn) btn.disabled = true;
+    var sessionId = d.sessionId || currentChatId();
+    Promise.resolve()
+      .then(function () {
+        if (!sessionId) throw new Error('no session');
+        if (d.turnId) return d.turnId;
+        return window.texpileSession.turnDiff(sessionId).then(function (value) {
+          var fresh = normalizeTurnDiff(value);
+          if (!fresh) return null;
+          if (fresh.sessionId) sessionId = fresh.sessionId;
+          turnDiff = fresh;
+          renderTurnDiffBar();
+          return fresh.turnId || null;
+        });
+      })
+      .then(function (turnId) {
+        return window.texpileSession.revertTurn(sessionId, turnId || null);
+      })
+      .then(function (res) {
+        if (res && res.ok === false) throw new Error(sessionErrorText(res.error));
+        var restored = res && Array.isArray(res.restored) ? res.restored.length : d.files.length;
+        dismissTurnDiff();
+        showToast(tr('revertedToast', { files: restored }), 5000);
+      })
+      .catch(function (e) {
+        showToast(tr('revertFailed', { err: sessionErrorText(e) }), 7000);
+      })
+      .then(function () {
+        reverting = false;
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = tr('revertTurn');
+        }
+      });
+  }
+
+  function closeDiffModal() {
+    var overlay = diffModal;
+    diffModal = null;
+    diffModalRender = null;
+    if (!overlay) return;
+    document.removeEventListener('keydown', overlay.__twKey, true);
+    overlay.remove();
+    var back = overlay.__twBack;
+    if (back && typeof back.focus === 'function') back.focus();
+  }
+
+  function openDiffModal() {
+    var d = turnDiff;
+    if (!d || !document.body) return;
+    ensureUiStyle();
+    closeDiffModal();
+    var overlay = pickEl('div', 'twdiff-backdrop');
+    overlay.id = 'typwriter-diff-modal';
+    var panel = pickEl('div', 'twdiff-panel');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-label', tr('diffModalTitle'));
+    var head = pickEl('div', 'twdiff-head');
+    head.appendChild(pickEl('span', 'twdiff-title', tr('diffModalTitle')));
+    var close = pickEl('button', 'twdiff-x', '✕');
+    close.type = 'button';
+    close.title = tr('closeBtn');
+    close.setAttribute('aria-label', tr('closeBtn'));
+    close.addEventListener('click', closeDiffModal);
+    head.appendChild(close);
+    var body = pickEl('div', 'twdiff-body');
+    panel.appendChild(head);
+    panel.appendChild(body);
+    overlay.appendChild(panel);
+    overlay.__twKey = function (e) {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeDiffModal();
+    };
+    overlay.addEventListener('mousedown', function (e) {
+      if (e.target === overlay) closeDiffModal();
+    });
+    document.addEventListener('keydown', overlay.__twKey, true);
+    overlay.__twBack = document.activeElement;
+    diffModalRender = function (detail) {
+      body.textContent = '';
+      for (var i = 0; i < detail.files.length; i++) body.appendChild(diffFileSection(detail.files[i]));
+    };
+    diffModal = overlay;
+    diffModalRender(d);
+    document.body.appendChild(overlay);
+    close.focus();
+    // 事件里只带了统计、没带逐行内容：打开时现取一次完整的
+    var hasLines = false;
+    for (var i = 0; i < d.files.length; i++) {
+      if (hasLineSource(d.files[i])) {
+        hasLines = true;
+        break;
+      }
+    }
+    if (!hasLines && d.sessionId) {
+      body.appendChild(pickEl('div', 'twdiff-note', tr('loading')));
+      window.texpileSession.turnDiff(d.sessionId).then(
+        function (value) {
+          var full = normalizeTurnDiff(value);
+          if (!diffModalRender || !full) return;
+          if (turnDiff && turnDiff.sessionId === full.sessionId) turnDiff = full;
+          diffModalRender(full);
+        },
+        function () {
+          /* 取不到就只看统计 */
+          if (diffModalRender) diffModalRender(turnDiff || d);
+        }
+      );
+    }
+  }
+
+  // ---- 接线 ----
+  // 写作台切完模型/代理：同步名字；在已有对话的会话上换代理时宿主会另起一个新会话，这里说一声
+  window.addEventListener('typwriter:agent-selected', function (ev) {
+    var d = ev && ev.detail;
+    if (!d || typeof d !== 'object') return;
+    if (d.selected && d.selected.provider) setActiveAgent(d.selected.provider, d.newAgent);
+    if (d.switchedAgentOnLiveSession) {
+      showToast(tr('switchedAgentNewChat', { agent: d.newAgent || agentName || 'Orca' }), 4500);
+    }
+    refreshAgentPill();
+  });
+
+  // 一轮结束、宿主报上来这一轮改过的文件：右下角出一条，能看 Diff、能一键撤销
+  window.addEventListener('typwriter:turn-diff', function (ev) {
+    var d = normalizeTurnDiff(ev && ev.detail);
+    if (!d) return;
+    turnDiff = d;
+    renderTurnDiffBar();
+    if (diffModalRender) diffModalRender(d);
+  });
+
+  // Orca 侧栏换了代理：名字同步到面板；宿主备好了新会话就切过去，没有的话走和面板里切换同一条路
+  on('orca:agent-changed', function (ev) {
+    if (!ev || typeof ev !== 'object') return;
+    var provider = ev.provider || ev.agent || ev.agentId || (ev.selected && ev.selected.provider) || (ev.selection && ev.selection.provider) || '';
+    var previous = agentProvider;
+    if (provider) setActiveAgent(String(provider), ev.name || ev.displayName);
+    else if (ev.name) setActiveAgent('', ev.name);
+    if (!provider) return;
+    provider = String(provider);
+    var ses = window.__TYPWRITER_AGENT_SESSION__;
+    var next = ev.nextSessionId || ev.openChat;
+    if (next && ses && typeof ses.openChat === 'function') {
+      Promise.resolve(ses.openChat(next)).catch(function () {});
+      if (previous && previous !== provider) {
+        showToast(tr('switchedAgentNewChat', { agent: agentName }), 4500);
+      }
+      return;
+    }
+    // 页面里刚切过（selectModel 触发的广播）：名字已经同步过，不重复走切换流程
+    if (provider === lastSelectProvider && Date.now() - lastSelectAt < 15000) return;
+    if (previous && previous !== provider) switchAgent(provider);
+  });
+
+  if (document.body) watchAgentPanel();
+  else document.addEventListener('DOMContentLoaded', watchAgentPanel);
+
   on('orca:locale-changed', function (ev) {
     if (ev && ev.locale) {
       window.__TYPWRITER_LOCALE__ = ev.locale;
       if (document && document.documentElement) document.documentElement.lang = ev.locale;
+      refreshAgentPill(); // 胶囊上的提示文字是按当时的界面语言写的
     }
   });
 

@@ -2,15 +2,48 @@
 // Adapts Orca's installed agent CLIs (`orca agent list/installed/models/launch/send/wait/read`
 // and `orca worktree ps`) into the `window.texpileSession` WireEvent contract consumed by
 // Typwriter's Agent Panel (`nativeBridge.ts`).
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { runOrcaJson } from './orca-cli.js';
 
 const MODEL_CACHE_TTL_MS = 5 * 60_000;
 const MODEL_PROBE_TIMEOUT_MS = 8_000;
 const WORKTREE_CACHE_TTL_MS = 15_000;
+
+// Most turns end within seconds: poll quickly right after a message lands, then back off.
+const POLL_FAST_WINDOW_MS = 15_000;
+const POLL_FAST_MS = 400;
+const POLL_SLOW_MS = 1000;
+
+// Used when `orca agent installed` lists nothing, so the catalog still offers every bundled agent.
+const FALLBACK_AGENTS = [
+  { id: 'claude', name: 'Claude', default: true },
+  { id: 'codex', name: 'Codex', default: false },
+  { id: 'antigravity', name: 'Antigravity', default: false },
+  { id: 'zcode', name: 'ZCode', default: false }
+];
+
+const PERSONA_MAX_CHARS = 4000;
+const PRESET_SKILLS_MAX = 20;
+const AGENT_EDIT_NOTE =
+  '\n\n[Orca Edit Note] If your edit tool requires reading the file first, read only the cited line range and keep your edit strictly within those bounds.';
+
+// Turn-level `.typ` snapshot (diff summary + revert)
+const TYP_SNAPSHOT_SKIP_DIRS = new Set(['.git', 'node_modules', 'bin', '.orca']);
+const TYP_SNAPSHOT_MAX_FILES = 60;
+const TYP_SNAPSHOT_MAX_BYTES = 512 * 1024;
+const TYP_SCAN_MAX_DEPTH = 16;
+const TYP_SCAN_MAX_DIRS = 2000;
+// Snapshots hold file contents, so only the most recent sessions stay revertable.
+const TURN_SNAPSHOT_MAX_SESSIONS = 16;
+const DIFF_CONTEXT_LINES = 3;
+const DIFF_PREVIEW_MAX_CHARS = 4000;
+const DIFF_LINE_MAX_CHARS = 240;
+// Above this the changed middle is reported as a whole removed+added block instead of aligned line by line.
+const DIFF_MAX_LCS_CELLS = 1_000_000;
 
 export function normPath(p) {
   const s = String(p || '')
@@ -30,6 +63,26 @@ function readableTitle(text) {
     return intent ? `${file} L${m[2]}–${m[3]} · ${intent.slice(0, 28)}` : `${file} L${m[2]}–${m[3]}`;
   }
   return raw.split(/\r?\n/)[0].slice(0, 48);
+}
+
+function baseName(target) {
+  return String(target)
+    .trim()
+    .replace(/^file:\/\//i, '')
+    .replace(/[?#].*$/, '')
+    .replace(/[\\/]+$/, '')
+    .split(/[\\/]/)
+    .pop();
+}
+
+/** Tool label plus the file it touched (`edit_file (intro.typ)`), when the entry says which one. */
+function toolDisplayName(entry) {
+  const raw = String(entry.name || entry.tool || 'tool').replace(/\s+/g, ' ').trim() || 'tool';
+  const target = [entry.path, entry.file, entry.target, entry.input?.path, entry.input?.file, entry.args?.path].find(
+    (v) => typeof v === 'string' && v.trim()
+  );
+  const file = target ? baseName(target) : '';
+  return file && file !== raw ? `${raw.slice(0, 120)} (${file.slice(0, 80)})` : raw;
 }
 
 /**
@@ -83,7 +136,7 @@ export function entriesToWireEvents(entries, { ownRpcIds, startSeq = 1, now = Da
 
     if (entry.kind === 'tool') {
       const callId = String(entry.callId || entry.id || `tool-${i}-${seq}`);
-      const name = String(entry.name || entry.tool || 'tool');
+      const name = toolDisplayName(entry);
       events.push({
         type: 'tool/call',
         seq: seq++,
@@ -116,6 +169,297 @@ export function entriesToWireEvents(entries, { ownRpcIds, startSeq = 1, now = Da
   return events;
 }
 
+function normalizeAgents(agents) {
+  return agents
+    .filter((a) => a?.id)
+    .map((a) => ({ id: String(a.id), name: String(a.name || a.id), default: Boolean(a.default) }));
+}
+
+function normalizeModel(m) {
+  const efforts = Array.isArray(m.efforts) ? m.efforts.map((e) => (typeof e === 'string' ? e : e?.value)).filter(Boolean) : [];
+  const defaultEffort = m.defaultEffort ? String(m.defaultEffort) : null;
+  const reasoning = {};
+  if (efforts.length) reasoning.efforts = efforts;
+  if (defaultEffort) reasoning.defaultEffort = defaultEffort;
+  return {
+    id: String(m.id),
+    name: String(m.label || m.name || m.id),
+    isDefault: Boolean(m.isDefault),
+    defaultEffort,
+    ...(Object.keys(reasoning).length ? { reasoning } : {})
+  };
+}
+
+/** Fill in the agent's own default model/effort when the saved selection only names a provider. */
+function resolveDefaultSelection(current, groups) {
+  const resolved = { ...current };
+  if (resolved.model || !Array.isArray(groups)) return resolved;
+  const group = groups.find((g) => g.id === resolved.provider) || groups[0];
+  const model = group?.models?.find((m) => m.isDefault) || group?.models?.[0];
+  if (!model) return resolved;
+  if (model.id !== 'default') resolved.model = model.id;
+  resolved.reasoningEffort = current.reasoningEffort ?? model.reasoning?.defaultEffort ?? null;
+  return resolved;
+}
+
+function paperDirectoryNote(cwd) {
+  return `[Typwriter Paper Directory: ${cwd}]\nPlease operate on files inside this directory.`;
+}
+
+/** `[Typwriter Assistant Preset]` preamble from the persona / preferred-skills settings, or `''`. */
+function presetHeader(settings) {
+  const persona = typeof settings.agentPersona === 'string' ? settings.agentPersona.trim().slice(0, PERSONA_MAX_CHARS) : '';
+  const raw = settings.agentPresetSkills;
+  const listed = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[,，\n]/) : [];
+  const skills = [...new Set(listed.map((s) => String(s).trim()).filter(Boolean))].slice(0, PRESET_SKILLS_MAX);
+  if (!persona && !skills.length) return '';
+  const lines = ['[Typwriter Assistant Preset]'];
+  if (persona) lines.push(`Persona: ${persona}`);
+  if (skills.length) lines.push(`Preferred Skills: ${skills.join(', ')}`);
+  return lines.join('\n');
+}
+
+// ---- Turn-level `.typ` snapshot, diff and revert ----
+
+const SAME = 0;
+const DEL = 1;
+const ADD = 2;
+
+/** Lines carrying their (normalized) line ending, so a lost final newline still counts as a change. */
+function splitLines(text) {
+  const s = String(text ?? '').replace(/\r\n?/g, '\n');
+  return s ? s.match(/[^\n]*\n|[^\n]+$/g) || [] : [];
+}
+
+function sameText(a, b) {
+  return a === b || splitLines(a).join('') === splitLines(b).join('');
+}
+
+/** Longest-common-subsequence length of every suffix pair; `lineOps` walks it back into an edit script. */
+function lcsTable(a, b) {
+  const w = b.length + 1;
+  const dp = new Uint32Array((a.length + 1) * w);
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      dp[i * w + j] = a[i] === b[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+    }
+  }
+  return dp;
+}
+
+/**
+ * Line-level edit script between two texts, as `{ t, s }` ops in file order.
+ * The common head and tail are trimmed first, so the LCS table only covers the changed middle.
+ */
+function lineOps(oldText, newText) {
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tailA = a.length;
+  let tailB = b.length;
+  while (tailA > head && tailB > head && a[tailA - 1] === b[tailB - 1]) {
+    tailA--;
+    tailB--;
+  }
+  const midA = a.slice(head, tailA);
+  const midB = b.slice(head, tailB);
+  const ops = [];
+  for (let i = 0; i < head; i++) ops.push({ t: SAME, s: a[i] });
+
+  if (midA.length * midB.length > DIFF_MAX_LCS_CELLS) {
+    for (const s of midA) ops.push({ t: DEL, s });
+    for (const s of midB) ops.push({ t: ADD, s });
+  } else {
+    const w = midB.length + 1;
+    const dp = lcsTable(midA, midB);
+    let i = 0;
+    let j = 0;
+    while (i < midA.length && j < midB.length) {
+      if (midA[i] === midB[j]) {
+        ops.push({ t: SAME, s: midA[i] });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) {
+        ops.push({ t: DEL, s: midA[i] });
+        i++;
+      } else {
+        ops.push({ t: ADD, s: midB[j] });
+        j++;
+      }
+    }
+    for (; i < midA.length; i++) ops.push({ t: DEL, s: midA[i] });
+    for (; j < midB.length; j++) ops.push({ t: ADD, s: midB[j] });
+  }
+
+  for (let i = tailA; i < a.length; i++) ops.push({ t: SAME, s: a[i] });
+  return ops;
+}
+
+function clipLine(line) {
+  const s = line.replace(/\n$/, '');
+  return s.length > DIFF_LINE_MAX_CHARS ? `${s.slice(0, DIFF_LINE_MAX_CHARS)}…` : s;
+}
+
+/** Compact unified-diff preview of one file with `DIFF_CONTEXT_LINES` of context, capped at `maxChars`. */
+function unifiedPreview(path, status, ops, maxChars = DIFF_PREVIEW_MAX_CHARS) {
+  const truncatedNote = '\n… (diff truncated)';
+  const lines = [
+    `--- ${status === 'created' ? '/dev/null' : `a/${path}`}`,
+    `+++ ${status === 'deleted' ? '/dev/null' : `b/${path}`}`
+  ];
+  let used = lines[0].length + lines[1].length + 1;
+  const push = (line) => {
+    if (used + line.length + 1 > maxChars - truncatedNote.length) return false;
+    lines.push(line);
+    used += line.length + 1;
+    return true;
+  };
+  // `-start,count` / `+start,count`; an empty side is shown as the line it sits after.
+  const range = (start, count) => (count === 0 ? `${start - 1},0` : `${start}${count === 1 ? '' : `,${count}`}`);
+
+  let truncated = false;
+  let i = 0;
+  let oldLine = 1;
+  let newLine = 1;
+  while (i < ops.length && !truncated) {
+    if (ops[i].t === SAME) {
+      oldLine++;
+      newLine++;
+      i++;
+      continue;
+    }
+    // Changes separated by no more than their combined context share one hunk.
+    let last = i;
+    let gap = 0;
+    for (let k = i + 1; k < ops.length && gap <= 2 * DIFF_CONTEXT_LINES; k++) {
+      if (ops[k].t === SAME) gap++;
+      else {
+        last = k;
+        gap = 0;
+      }
+    }
+    const from = Math.max(0, i - DIFF_CONTEXT_LINES);
+    const to = Math.min(ops.length - 1, last + DIFF_CONTEXT_LINES);
+    let oldCount = 0;
+    let newCount = 0;
+    for (let k = from; k <= to; k++) {
+      if (ops[k].t !== ADD) oldCount++;
+      if (ops[k].t !== DEL) newCount++;
+    }
+    oldLine -= i - from;
+    newLine -= i - from;
+    truncated = !push(`@@ -${range(oldLine, oldCount)} +${range(newLine, newCount)} @@`);
+    for (let k = from; k <= to && !truncated; k++) {
+      const op = ops[k];
+      truncated = !push(`${op.t === SAME ? ' ' : op.t === DEL ? '-' : '+'}${clipLine(op.s)}`);
+      if (op.t !== ADD) oldLine++;
+      if (op.t !== DEL) newLine++;
+    }
+    i = to + 1;
+  }
+  const text = lines.join('\n');
+  return truncated ? `${text}${truncatedNote}` : text;
+}
+
+/**
+ * One file's change. `addedLines` / `removedLines` / `diffPreview` are the canonical fields;
+ * `added` / `removed` / `diff` repeat them under the names the workbench's shim renders.
+ * @returns {{ path: string, status: 'modified'|'created'|'deleted', addedLines: number, removedLines: number, diffPreview: string, added: number, removed: number, diff: string }}
+ */
+function fileDiff(path, status, oldText, newText) {
+  const ops = lineOps(oldText, newText);
+  let added = 0;
+  let removed = 0;
+  for (const op of ops) {
+    if (op.t === ADD) added++;
+    else if (op.t === DEL) removed++;
+  }
+  const diff = unifiedPreview(path, status, ops);
+  return { path, status, addedLines: added, removedLines: removed, diffPreview: diff, added, removed, diff };
+}
+
+/**
+ * Read every `.typ` file under `cwd` into `{ files: Map<relPosixPath, content>, complete }`.
+ * Symlinks are never followed. `complete` is false when a cap or a read error left a `.typ` file
+ * out, i.e. when "not in `files`" does not prove "does not exist".
+ */
+async function scanTypFiles(cwd) {
+  const files = new Map();
+  let complete = true;
+  if (typeof cwd !== 'string' || !cwd.trim() || !existsSync(cwd)) return { files, complete };
+
+  const root = resolve(cwd);
+  const dirs = [root];
+  const depths = [0];
+  for (let d = 0; d < dirs.length; d++) {
+    let dirents;
+    try {
+      dirents = await readdir(dirs[d], { withFileTypes: true });
+    } catch {
+      complete = false;
+      continue;
+    }
+    for (const entry of dirents) {
+      if (entry.isDirectory()) {
+        if (TYP_SNAPSHOT_SKIP_DIRS.has(entry.name)) continue;
+        if (depths[d] >= TYP_SCAN_MAX_DEPTH || dirs.length >= TYP_SCAN_MAX_DIRS) {
+          complete = false;
+          continue;
+        }
+        dirs.push(join(dirs[d], entry.name));
+        depths.push(depths[d] + 1);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.typ')) {
+        if (files.size >= TYP_SNAPSHOT_MAX_FILES) {
+          complete = false;
+          continue;
+        }
+        const full = join(dirs[d], entry.name);
+        try {
+          // Only UTF-8 is snapshotted: restoring re-encodes the stored string, which must be lossless.
+          if ((await stat(full)).size > TYP_SNAPSHOT_MAX_BYTES) {
+            complete = false;
+            continue;
+          }
+          const bytes = await readFile(full);
+          if (!isUtf8(bytes)) {
+            complete = false;
+            continue;
+          }
+          files.set(relative(root, full).split(sep).join('/'), bytes.toString('utf8'));
+        } catch {
+          complete = false;
+        }
+      }
+    }
+  }
+  return { files, complete };
+}
+
+/** `Map<relPosixPath, content>` of the `.typ` files under `cwd`; empty when `cwd` is missing. */
+export async function snapshotTypFiles(cwd) {
+  return (await scanTypFiles(cwd)).files;
+}
+
+/**
+ * Compare two `snapshotTypFiles` results into per-file entries (see `fileDiff` for the fields).
+ * Files only in `after` count as created only when `created` is on: that needs a `before` that
+ * captured every `.typ` file, or an older unseen file would be mistaken for a new one.
+ */
+export function diffTypFiles(before, after, { created = true } = {}) {
+  const files = [];
+  for (const [path, oldText] of before) {
+    if (!after.has(path)) files.push(fileDiff(path, 'deleted', oldText, null));
+    else if (!sameText(oldText, after.get(path))) files.push(fileDiff(path, 'modified', oldText, after.get(path)));
+  }
+  if (created) {
+    for (const [path, newText] of after) {
+      if (!before.has(path)) files.push(fileDiff(path, 'created', null, newText));
+    }
+  }
+  return files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
 export class OrcaSessionManager {
   /**
    * @param {{ store: any, logger?: any, cli?: { runOrcaJson: typeof runOrcaJson } }} opts
@@ -137,8 +481,12 @@ export class OrcaSessionManager {
     this.activeTurns = new Map();
     /** @type {Set<string>} */
     this.ownRpcIds = new Set();
+    /** @type {Map<string, { turnId: string, cwd: string, before: Map<string, string>, complete: boolean, createdAt: number }>} */
+    this.turnSnapshots = new Map();
+    /** @type {Map<string, { turnId: string, sessionId: string, cwd: string, files: Array<Record<string, any>>, partial: boolean, createdAt: number }>} */
+    this.lastTurnDiff = new Map();
 
-    this.modelCache = { at: 0, groups: null, installed: null };
+    this.modelCache = { at: 0, groups: null, installed: null, agents: null };
     this.worktreeCache = { at: 0, list: [] };
     this.closed = false;
   }
@@ -226,16 +574,45 @@ export class OrcaSessionManager {
     return list;
   }
 
+  /**
+   * Best `--worktree` selector for a paper directory.
+   * `isSubfolder` is true when `cwd` sits inside the matched worktree rather than being it, in which
+   * case the prompt still has to name the paper directory.
+   */
   async #findWorktreeSelector(cwd) {
-    if (!cwd) return null;
+    const none = { selector: null, isSubfolder: false };
+    if (typeof cwd !== 'string' || !cwd) return none;
     const target = normPath(cwd);
+    const pickSelector = (w) =>
+      w.identity?.key
+        ? `identity:${w.identity.key}`
+        : w.address?.worktree
+          ? w.address.worktree
+          : w.worktreeId
+            ? `id:${w.worktreeId}`
+            : null;
+
     const list = await this.#getWorktrees();
-    const hit = list.find((w) => normPath(w?.path) === target);
-    if (!hit) return null;
-    if (hit.identity?.key) return `identity:${hit.identity.key}`;
-    if (hit.address?.worktree) return hit.address.worktree;
-    if (hit.worktreeId) return `id:${hit.worktreeId}`;
-    return null;
+    const exact = list.find((w) => normPath(w?.path) === target);
+    const exactSelector = exact ? pickSelector(exact) : null;
+    if (exactSelector) return { selector: exactSelector, isSubfolder: false };
+
+    // Longest listed ancestor: the paper folder inside a repo worktree.
+    let ancestor = null;
+    let ancestorDepth = 0;
+    for (const w of list) {
+      const p = normPath(w?.path);
+      if (p && target.startsWith(`${p}/`) && p.length > ancestorDepth) {
+        ancestor = w;
+        ancestorDepth = p.length;
+      }
+    }
+    const ancestorSelector = ancestor ? pickSelector(ancestor) : null;
+    if (ancestorSelector) return { selector: ancestorSelector, isSubfolder: true };
+
+    // A folder `worktree ps` does not list yet.
+    if (existsSync(cwd)) return { selector: `path:${cwd}`, isSubfolder: false };
+    return none;
   }
 
   async #getInstalledAgents() {
@@ -248,6 +625,18 @@ export class OrcaSessionManager {
       this.modelCache.installed = agents;
     }
     return agents;
+  }
+
+  /** Installed agents, or the bundled four when the CLI lists none, as `{ raw, list }`. */
+  async #agentRoster() {
+    const installed = await this.#getInstalledAgents();
+    const raw = installed.length ? installed : FALLBACK_AGENTS;
+    return { raw, list: normalizeAgents(raw) };
+  }
+
+  /** Installed agents as `{ id, name, default }`, falling back to the bundled four. */
+  async getInstalledAgents() {
+    return (await this.#agentRoster()).list;
   }
 
   async getInstalledAgentsMap() {
@@ -279,88 +668,111 @@ export class OrcaSessionManager {
   }
 
   invalidateModelCache() {
-    this.modelCache = { at: 0, groups: null, installed: null };
+    this.modelCache = { at: 0, groups: null, installed: null, agents: null };
   }
 
+  /**
+   * Agent groups with their models, plus the installed `agents` and the `default` selection with the
+   * agent's own default model/effort filled in when the saved selection only names a provider.
+   */
   async modelCatalog() {
     const current = await this.getCurrentSelection();
-    if (this.modelCache.groups && Date.now() - this.modelCache.at < MODEL_CACHE_TTL_MS) {
-      return { default: current, groups: this.modelCache.groups };
+    if (!this.modelCache.groups || Date.now() - this.modelCache.at >= MODEL_CACHE_TTL_MS) {
+      const { raw, list: agents } = await this.#agentRoster();
+
+      const groups = await Promise.all(
+        agents.map(async ({ id, name }) => {
+          let models = [];
+          try {
+            const r = await this.cli.runOrcaJson(['agent', 'models', '--agent', id], {
+              timeoutMs: MODEL_PROBE_TIMEOUT_MS
+            });
+            if (r.ok && Array.isArray(r.result?.models)) {
+              models = r.result.models.filter((m) => m && m.id).map(normalizeModel);
+            }
+          } catch {
+            /* fall back to default entry */
+          }
+          if (!models.length) {
+            models = [{ id: 'default', name: `${name} (Default)`, isDefault: true, defaultEffort: null }];
+          }
+          return { id, name, models };
+        })
+      );
+
+      this.modelCache = { at: Date.now(), groups, installed: raw, agents };
     }
 
-    const installed = await this.#getInstalledAgents();
-    const agents = installed.length
-      ? installed
-      : [
-          { id: 'claude', name: 'Claude', default: true },
-          { id: 'codex', name: 'Codex', default: false },
-          { id: 'antigravity', name: 'Antigravity', default: false },
-          { id: 'zcode', name: 'ZCode', default: false }
-        ];
-
-    const groups = await Promise.all(
-      agents.map(async (agent) => {
-        const id = String(agent.id);
-        const name = String(agent.name || id);
-        let models = [];
-        try {
-          const r = await this.cli.runOrcaJson(['agent', 'models', '--agent', id], {
-            timeoutMs: MODEL_PROBE_TIMEOUT_MS
-          });
-          if (r.ok && Array.isArray(r.result?.models)) {
-            models = r.result.models
-              .filter((m) => m && m.id)
-              .map((m) => {
-                const efforts = Array.isArray(m.efforts)
-                  ? m.efforts.map((e) => (typeof e === 'string' ? e : e?.value)).filter(Boolean)
-                  : [];
-                return {
-                  id: String(m.id),
-                  name: String(m.label || m.name || m.id),
-                  ...(efforts.length
-                    ? {
-                        reasoning: {
-                          efforts,
-                          ...(m.defaultEffort ? { defaultEffort: String(m.defaultEffort) } : {})
-                        }
-                      }
-                    : {})
-                };
-              });
-          }
-        } catch {
-          /* fall back to default entry */
-        }
-        if (!models.length) {
-          models = [{ id: 'default', name: `${name} (Default)` }];
-        }
-        return { id, name, models };
-      })
-    );
-
-    this.modelCache = { at: Date.now(), groups, installed: agents };
-    return { default: current, groups };
+    return {
+      default: resolveDefaultSelection(current, this.modelCache.groups),
+      groups: this.modelCache.groups,
+      agents: this.modelCache.agents
+    };
   }
 
-  async selectModel({ sessionId, provider, model, reasoningEffort } = {}) {
+  /** The agent's default model from the cached catalog (probing it first when cold), or `null`. */
+  async #defaultModelOf(agentId) {
+    if (!this.modelCache.groups) await this.modelCatalog().catch(() => null);
+    const models = this.modelCache.groups?.find((g) => g.id === agentId)?.models || [];
+    return models.find((m) => m.isDefault && m.id !== 'default') || models.find((m) => m.id !== 'default') || null;
+  }
+
+  /**
+   * Persist the agent/model/effort selection and apply it to `sessionId`.
+   * A live Orca session cannot change its agent (`orca agent send` keeps the launched one), so
+   * switching agent there continues in a fresh draft and reports `nextSessionId`.
+   */
+  async selectModel({ sessionId, provider, model, reasoningEffort, autoSwitchSession = true } = {}) {
     const prev = await this.getCurrentSelection();
-    const next = {
-      provider: provider !== undefined ? (provider ? String(provider) : prev.provider) : prev.provider,
-      model: model !== undefined ? (model ? String(model) : null) : prev.model,
-      reasoningEffort:
-        reasoningEffort !== undefined ? (reasoningEffort ? String(reasoningEffort) : null) : prev.reasoningEffort
-    };
+    const nextProvider = provider ? String(provider) : prev.provider;
+    // Another agent does not know the previous agent's model id or effort. When the caller switches
+    // without having chosen a model (`undefined`, or the explicit `null` the workbench sends), start
+    // from the new agent's own default model.
+    const useAgentDefault = Boolean(provider) && nextProvider !== prev.provider && !model;
+    const fresh = useAgentDefault ? await this.#defaultModelOf(nextProvider) : null;
+    const nextModel = model ? String(model) : useAgentDefault ? (fresh?.id ?? null) : model === undefined ? prev.model : null;
+    const nextEffort =
+      reasoningEffort !== undefined
+        ? reasoningEffort
+          ? String(reasoningEffort)
+          : null
+        : useAgentDefault
+          ? (fresh?.defaultEffort ?? null)
+          : prev.reasoningEffort;
+    const next = { provider: nextProvider, model: nextModel, reasoningEffort: nextEffort };
     await this.store.setSettings({ orcaAgentSelection: next });
 
-    if (sessionId) {
-      const map = await this.#loadSessions();
-      if (map[sessionId]) {
-        map[sessionId].agent = next.provider || map[sessionId].agent;
-        map[sessionId].model = next.model;
-        map[sessionId].reasoningEffort = next.reasoningEffort;
-        await this.#saveSessions();
-      }
+    if (!sessionId) return { selected: next };
+    const map = await this.#loadSessions();
+    const entry = map[sessionId];
+    if (!entry) return { selected: next };
+
+    if (!entry.orcaSessionId) {
+      // Nothing launched yet: the new agent simply takes over this draft.
+      entry.agent = next.provider || entry.agent;
+      entry.model = next.model;
+      entry.reasoningEffort = next.reasoningEffort;
+      await this.#saveSessions();
+      return { selected: next };
     }
+
+    if (next.provider && entry.agent && next.provider !== entry.agent) {
+      let nextSessionId = null;
+      if (autoSwitchSession !== false) {
+        nextSessionId = (await this.createSession({ cwd: entry.cwd })).sessionId;
+      }
+      return {
+        selected: next,
+        switchedAgentOnLiveSession: true,
+        previousAgent: entry.agent,
+        newAgent: next.provider,
+        nextSessionId
+      };
+    }
+
+    entry.model = next.model;
+    entry.reasoningEffort = next.reasoningEffort;
+    await this.#saveSessions();
     return { selected: next };
   }
 
@@ -558,24 +970,33 @@ export class OrcaSessionManager {
     if (requestId) this.ownRpcIds.add(requestId);
     const turnState = { cancelled: false };
     this.activeTurns.set(sessionId, turnState);
+    // Orca's edit tools read the whole file first: keep the agent inside the cited range.
+    const outgoing = body.includes('[AG-EDIT]') ? `${body}${AGENT_EDIT_NOTE}` : body;
 
     if (!entry.orcaSessionId) {
-      const worktreeSelector = await this.#findWorktreeSelector(entry.cwd);
-      const launchPrompt =
-        !worktreeSelector && entry.cwd
-          ? `[Typwriter Paper Directory: ${entry.cwd}]\nPlease operate on files inside this directory.\n\n${body}`
-          : body;
+      const worktreeInfo = await this.#findWorktreeSelector(entry.cwd);
+      const settings = (await this.store.getSettings()) || {};
+      let launchPrompt = outgoing;
+      // Without a worktree the agent starts elsewhere; in an ancestor worktree it would roam the
+      // whole repo. Either way, name the paper directory explicitly.
+      if ((!worktreeInfo.selector || worktreeInfo.isSubfolder) && entry.cwd) {
+        launchPrompt = `${paperDirectoryNote(entry.cwd)}\n\n${launchPrompt}`;
+      }
+      const preset = presetHeader(settings);
+      if (preset) launchPrompt = `${preset}\n\n${launchPrompt}`;
 
       const args = ['agent', 'launch', '--agent', agent, '--surface', 'chat', '--prompt', launchPrompt];
-      if (worktreeSelector) args.push('--worktree', worktreeSelector);
+      if (worktreeInfo.selector) args.push('--worktree', worktreeInfo.selector);
       if (model && model !== 'default') {
         args.push('--model', model);
         if (effort) args.push('--effort', effort);
       }
 
+      await this.#beginTurnSnapshot(sessionId, entry.cwd);
       const r = await this.cli.runOrcaJson(args, { timeoutMs: 45_000 });
       if (!r.ok) {
         this.activeTurns.delete(sessionId);
+        this.turnSnapshots.delete(sessionId);
         const msg = r.error || 'Failed to launch Orca agent';
         this.#pushEvent(sessionId, { type: 'turn/error', data: { error: msg } });
         throw new Error(msg);
@@ -605,12 +1026,14 @@ export class OrcaSessionManager {
       return { accepted: true, sessionId };
     }
 
+    await this.#beginTurnSnapshot(sessionId, entry.cwd);
     const r = await this.cli.runOrcaJson(
-      ['agent', 'send', `orca_session_id:${entry.orcaSessionId}`, '--text', body],
+      ['agent', 'send', `orca_session_id:${entry.orcaSessionId}`, '--text', outgoing],
       { timeoutMs: 30_000 }
     );
     if (!r.ok) {
       this.activeTurns.delete(sessionId);
+      this.turnSnapshots.delete(sessionId);
       const msg = r.error || 'Failed to send message to Orca agent';
       this.#pushEvent(sessionId, { type: 'turn/error', data: { error: msg } });
       throw new Error(msg);
@@ -627,6 +1050,7 @@ export class OrcaSessionManager {
   }
 
   async #trackTurnCompletion(sessionId, orcaSessionId, sendRequestId, turnState) {
+    const turnSnap = this.turnSnapshots.get(sessionId);
     try {
       const beforePage = await this.page({ sessionId, maxMessages: 100 });
       const seenTools = new Set(
@@ -660,6 +1084,31 @@ export class OrcaSessionManager {
         return assistants;
       };
 
+      const emitTurnDiffIfAny = async () => {
+        // A newer turn on this session replaced the snapshot: that turn owns the diff.
+        if (!turnSnap || this.turnSnapshots.get(sessionId) !== turnSnap) return;
+        try {
+          const { files, partial } = await this.#diffSince(turnSnap);
+          // The scan is async: an aborted turn must not be summarized after its `turn/aborted`.
+          if (this.closed || turnState.cancelled) return;
+          if (!files.length) {
+            this.lastTurnDiff.delete(sessionId);
+            return;
+          }
+          const diff = { turnId: turnSnap.turnId, sessionId, cwd: turnSnap.cwd, files, partial, createdAt: Date.now() };
+          this.lastTurnDiff.set(sessionId, diff);
+          this.#pushEvent(sessionId, { type: 'typwriter/turn-diff', data: diff });
+        } catch (err) {
+          this.logger?.write?.(`[orca-session] turn diff failed: ${err?.message || err}`);
+        }
+      };
+      const finishTurn = async () => {
+        await emitTurnDiffIfAny();
+        // The diff scan is async: the turn may have been cancelled or the manager closed meanwhile.
+        if (this.closed || turnState.cancelled) return;
+        this.#pushEvent(sessionId, { type: 'turn/end' });
+      };
+
       let waitSettled = false;
       const waitPromise = sendRequestId
         ? this.cli.runOrcaJson(['agent', 'wait', String(sendRequestId), '--timeout', '300'], { timeoutMs: 310_000 }).finally(() => {
@@ -671,7 +1120,9 @@ export class OrcaSessionManager {
       const deadline = startedAt + 300_000;
       while (!this.closed && !turnState.cancelled && Date.now() < deadline) {
         if (waitPromise && waitSettled) break;
-        await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+        const elapsed = Date.now() - startedAt;
+        const delay = elapsed < POLL_FAST_WINDOW_MS ? Math.min(this.pollIntervalMs, POLL_FAST_MS) : Math.min(this.pollIntervalMs, POLL_SLOW_MS);
+        await new Promise((r) => setTimeout(r, delay));
         if (this.closed || turnState.cancelled) break;
         if (waitPromise && waitSettled) break;
 
@@ -701,11 +1152,11 @@ export class OrcaSessionManager {
             return;
           }
           if (state === 'done' && (pushedAssistantCount > initialAssistantCount || seenWorking || Date.now() - startedAt >= 5000)) {
-            this.#pushEvent(sessionId, { type: 'turn/end' });
+            await finishTurn();
             return;
           }
           if (!state && pushedAssistantCount > initialAssistantCount) {
-            this.#pushEvent(sessionId, { type: 'turn/end' });
+            await finishTurn();
             return;
           }
         }
@@ -724,12 +1175,12 @@ export class OrcaSessionManager {
 
         const status = wr.result?.status;
         if (wr.ok || status === 'done' || status === 'shared') {
-          this.#pushEvent(sessionId, { type: 'turn/end' });
+          await finishTurn();
         } else {
           this.#pushEvent(sessionId, { type: 'turn/error', data: { error: wr.error || 'Agent turn failed' } });
         }
       } else {
-        this.#pushEvent(sessionId, { type: 'turn/end' });
+        await finishTurn();
       }
     } catch (err) {
       if (!this.closed && !turnState.cancelled) {
@@ -740,6 +1191,101 @@ export class OrcaSessionManager {
         this.activeTurns.delete(sessionId);
       }
     }
+  }
+
+  /** Capture the paper's `.typ` files right before a turn, so the turn can be summarized and reverted. */
+  async #beginTurnSnapshot(sessionId, cwd) {
+    // Once this turn replaces the previous snapshot, the previous turn can no longer be reverted.
+    this.lastTurnDiff.delete(sessionId);
+    this.turnSnapshots.delete(sessionId);
+    try {
+      if (typeof cwd !== 'string' || !cwd || !existsSync(cwd)) return;
+      const { files, complete } = await scanTypFiles(cwd);
+      this.turnSnapshots.set(sessionId, { turnId: randomUUID(), cwd, before: files, complete, createdAt: Date.now() });
+    } catch (err) {
+      this.logger?.write?.(`[orca-session] turn snapshot failed: ${err?.message || err}`);
+    } finally {
+      // The entry is re-set on every turn, so insertion order runs least-recent first.
+      for (const stale of this.turnSnapshots.keys()) {
+        if (this.turnSnapshots.size <= TURN_SNAPSHOT_MAX_SESSIONS) break;
+        this.turnSnapshots.delete(stale);
+        this.lastTurnDiff.delete(stale);
+      }
+    }
+  }
+
+  /** `.typ` changes since `snap`. `partial` is set when not every file was tracked. */
+  async #diffSince(snap) {
+    const scan = await scanTypFiles(snap.cwd);
+    const root = resolve(snap.cwd);
+    const tracked = new Map();
+    let partial = !snap.complete || !scan.complete;
+    for (const [rel, text] of snap.before) {
+      if (scan.files.has(rel) || !existsSync(resolve(root, rel))) tracked.set(rel, text);
+      else partial = true; // still on disk but outside the scan caps: its changes cannot be judged
+    }
+    // Only a complete "before" scan proves an unseen file is new. Otherwise reverting could delete a paper file.
+    const files = diffTypFiles(tracked, scan.files, { created: snap.complete });
+    return { files, partial };
+  }
+
+  /** Diff of the last finished turn of `sessionId`, or `null` when it changed no `.typ` file. */
+  async getLastTurnDiff({ sessionId } = {}) {
+    return { ok: true, diff: (sessionId && this.lastTurnDiff.get(sessionId)) || null };
+  }
+
+  /**
+   * Put the paper's `.typ` files back the way they were before the last turn: rewritten and deleted
+   * files are restored from the snapshot, files the turn created are removed.
+   */
+  async revertLastTurn({ sessionId, turnId } = {}) {
+    const snap = sessionId ? this.turnSnapshots.get(sessionId) : null;
+    if (!snap || (turnId && snap.turnId !== turnId)) {
+      return { ok: false, error: 'No revertable snapshot found for this turn' };
+    }
+    if (this.activeTurns.has(sessionId)) {
+      return { ok: false, error: 'Cannot revert while the agent is still working on this turn' };
+    }
+    // Snapshot paths are relative and generated by us; still refuse anything resolving outside the paper directory.
+    const root = resolve(snap.cwd);
+    const inside = root.endsWith(sep) ? root : `${root}${sep}`;
+    const target = (rel) => {
+      const abs = resolve(root, rel);
+      return abs.startsWith(inside) ? abs : null;
+    };
+    try {
+      const { files } = await this.#diffSince(snap);
+      // Validate every path before touching the disk, so a bad one leaves the paper as it is.
+      if (files.some((f) => !target(f.path))) {
+        return { ok: false, error: 'Snapshot contains a path outside the paper directory' };
+      }
+      const restored = [];
+      for (const f of files) {
+        const abs = target(f.path);
+        if (f.status === 'created') {
+          await rm(abs, { force: true });
+        } else {
+          await mkdir(dirname(abs), { recursive: true });
+          await writeFile(abs, snap.before.get(f.path), 'utf8');
+        }
+        restored.push(f.path);
+      }
+      this.lastTurnDiff.delete(sessionId);
+      this.turnSnapshots.delete(sessionId);
+      return { ok: true, restored };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+
+  /** Where the session's live Orca agent is (`orca agent show`), for opening it in Orca's UI. */
+  async openInOrca({ sessionId } = {}) {
+    const entry = sessionId ? await this.#resolveSessionEntry(sessionId) : null;
+    if (!entry?.orcaSessionId) {
+      return { ok: false, error: 'Session has not been launched in Orca yet' };
+    }
+    const r = await this.cli.runOrcaJson(['agent', 'show', `orca_session_id:${entry.orcaSessionId}`], { timeoutMs: 5000 });
+    return { ok: true, orcaSessionId: entry.orcaSessionId, agent: entry.agent, show: r.ok ? r.result : null };
   }
 
   async cancel({ sessionId } = {}) {
@@ -810,5 +1356,7 @@ export class OrcaSessionManager {
       }
     }
     this.followers.clear();
+    this.turnSnapshots.clear();
+    this.lastTurnDiff.clear();
   }
 }

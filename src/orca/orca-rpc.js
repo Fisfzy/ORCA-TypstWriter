@@ -3,6 +3,7 @@
 //   - realpath workspace boundary confinement on ALL fs:*, shell:revealItem, and terminal:spawn
 //   - TopMost OS native dialogs via ../host/dialog.js with localized titles
 //   - Orca-native agent ecosystem (skills, plugins, models, MCP, permissions, opt-in L2Word skill)
+//   - Legacy DSH ACP is disabled: acp:* and agent:run never reach the upstream handlers that spawn `dsh`
 import { openFileDialog, openFolderDialog, saveFileDialog, messageBoxDialog } from '../host/dialog.js';
 import { assertInsideRoots, createScopedFsOps } from '../host/fsops.js';
 import { createDispatch } from '../host/rpc.js';
@@ -138,6 +139,29 @@ export function createOrcaDispatch({
     const o = opts && typeof opts === 'object' ? opts : {};
     return messageBoxDialog({ ...o, logger });
   };
+
+  // ---- Legacy DSH ACP: disabled ----
+  // The upstream acp:* handlers drive `acp.start()` (a `dsh --profile acp` process) and agent:run
+  // starts a throwaway ACP session of its own. None of them may run in Orca, so each is answered here.
+  const legacyAcpRefusal = () => ({
+    ok: false,
+    reason: 'orca-native',
+    error: 'Legacy ACP is disabled; use Orca native session bridge'
+  });
+  base.handlers['acp:start'] = async () => legacyAcpRefusal();
+  base.handlers['acp:prewarm'] = async () => legacyAcpRefusal();
+  base.handlers['acp:prompt'] = async () => legacyAcpRefusal();
+  base.handlers['acp:config'] = async () => legacyAcpRefusal();
+  base.handlers['acp:openChat'] = async () => legacyAcpRefusal();
+  base.handlers['acp:chats'] = async () => [];
+  base.handlers['acp:cancel'] = () => null;
+  base.handlers['acp:answer'] = () => null;
+  base.handlers['acp:close'] = () => null;
+  base.handlers['agent:cancel'] = () => null;
+  base.handlers['agent:run'] = async () => ({
+    ok: false,
+    error: 'Inline refine is replaced by Orca Agent selection editing'
+  });
 
   // ---- Orca-native Agent & Ecosystem adapters ----
   base.handlers['agent:detect'] = () => orcaSession.getInstalledAgentsMap();

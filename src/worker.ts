@@ -5,7 +5,13 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
-import type { ActiveAgentInfo, CompileResult, OrcaWorkspaceInfo, TypwriterStatus } from './protocol';
+import type {
+  ActiveAgentInfo,
+  CompileResult,
+  InstalledAgentInfo,
+  OrcaWorkspaceInfo,
+  TypwriterStatus
+} from './protocol';
 import { OrcaTypwriterHostServer, listTypFiles } from './orca/host-server.js';
 import { openInOrcaTab } from './orca/open-tab.js';
 import { normalizeOrcaLocale, workerStrings } from './orca/locale.js';
@@ -127,14 +133,32 @@ async function resolveActiveAgent(host: OrcaTypwriterHostServer): Promise<Active
   }
 }
 
+/** The agent CLIs Orca has installed, the choices of the sidebar switcher; `[]` when probing is off or fails. */
+async function resolveInstalledAgents(host: OrcaTypwriterHostServer): Promise<InstalledAgentInfo[]> {
+  if (process.env.TYPWRITER_SKIP_AGENT_PROBE === '1') return [];
+  try {
+    const list =
+      typeof host.orcaSession.getInstalledAgents === 'function' ? await host.orcaSession.getInstalledAgents() : [];
+    const out: InstalledAgentInfo[] = [];
+    for (const a of Array.isArray(list) ? list : []) {
+      if (typeof a?.id !== 'string' || !a.id) continue;
+      out.push({ id: a.id, name: String(a.name || a.id), ...(a.default ? { default: true } : {}) });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 async function buildStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): Promise<TypwriterStatus> {
   const endpoint = host.endpointInfo();
   const activeRoot = await host.store.getActiveRoot();
-  const [typFiles, mainFile, toolchain, activeAgent] = await Promise.all([
+  const [typFiles, mainFile, toolchain, activeAgent, installedAgents] = await Promise.all([
     activeRoot ? listTypFiles(activeRoot, 50) : Promise.resolve([]),
     activeRoot ? host.detectMainTypFile(activeRoot) : Promise.resolve(null),
     host.probeToolchain(),
-    resolveActiveAgent(host)
+    resolveActiveAgent(host),
+    resolveInstalledAgents(host)
   ]);
 
   return {
@@ -151,6 +175,7 @@ async function buildStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): 
     toolchain,
     orcaWorkspaces: cachedOrcaWorkspaces,
     activeAgent,
+    installedAgents,
     wordSkillInstalled: host.isWordSkillDeployed(),
     locale: normalizeOrcaLocale(host.orcaLocale)
   };
@@ -322,6 +347,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const picked = await host.pickFolder();
     const status = await pushStatus(orca, host);
     return toJson({ picked: picked ?? null, status });
+  });
+
+  // Sets the agent new Typwriter sessions run on.
+  orca.panels.handle('typwriter.selectAgent', async (input) => {
+    const provider = typeof input?.provider === 'string' ? input.provider.trim() : '';
+    if (!provider) {
+      throw new Error('Agent provider is required');
+    }
+    const res = await host.orcaSession.selectModel({ provider, model: input.model });
+    host.emit('orca:agent-changed', {
+      selected: res?.selected ?? { provider, model: input.model ?? null, reasoningEffort: null }
+    });
+    return toJson(await pushStatus(orca, host));
   });
 
   orca.panels.handle('typwriter.compile', async (input) => {

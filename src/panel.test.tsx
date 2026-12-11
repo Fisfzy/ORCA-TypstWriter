@@ -29,9 +29,15 @@ const orcaWorkspaces = [
 ];
 const activeAgent = { provider: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'high' };
 const noActiveAgent = { provider: null, model: null, reasoningEffort: null };
+const installedAgents = [
+  { id: 'claude', name: 'Claude', default: true },
+  { id: 'codex', name: 'Codex', default: false }
+];
 
 /** A workspace row: with `onPress` Orca draws a ListItem as a button named after its title. */
 const workspaceRow = (name: string) => ({ role: 'button', label: name });
+/** The sidebar agent switcher. */
+const agentSwitcher = { type: 'Select' };
 
 test('renders workbench status and opens workbench on button press', async () => {
   let openCalls = 0;
@@ -137,7 +143,7 @@ test('marks only the bound workspace current, whatever way each side spells its 
   assert.deepEqual(panel.refusals, []);
 });
 
-test('hides the Orca Workspaces card and Active Agent row when the host reports none', async () => {
+test('hides the Orca Workspaces card, agent switcher and Active Agent row when the host reports none', async () => {
   const host = mockHost({
     requests: {
       'typwriter.status': { ...sampleStatus, orcaWorkspaces: [], activeAgent: noActiveAgent }
@@ -147,7 +153,68 @@ test('hides the Orca Workspaces card and Active Agent row when the host reports 
   panel = await mount(panelModule, { host });
   assert.equal(panel.find({ text: /Orca Workspaces/ }), null);
   assert.equal(panel.find({ type: 'KeyValue', text: /Active Agent/ }), null);
+  assert.equal(panel.find(agentSwitcher), null);
   assert.ok(panel.find({ type: 'KeyValue', text: /Entry File main\.typ$/ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('switches the Orca agent from the sidebar and shows the newly active one', async () => {
+  const switched: TypwriterStatus = {
+    ...sampleStatus,
+    orcaWorkspaces,
+    installedAgents,
+    activeAgent: { provider: 'codex', model: null, reasoningEffort: null }
+  };
+  const selectInputs: unknown[] = [];
+  const host = mockHost({
+    requests: {
+      'typwriter.status': { ...sampleStatus, orcaWorkspaces, installedAgents, activeAgent },
+      'typwriter.selectAgent': (input) => {
+        selectInputs.push(input);
+        return switched;
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  // Every installed agent is an option; Orca's default is marked, and the active agent is the one chosen.
+  assert.equal(panel.find(agentSwitcher)?.label, 'Orca Agent');
+  assert.deepEqual(panel.find(agentSwitcher)?.props.options, [
+    { value: 'claude', label: 'Claude (Default)' },
+    { value: 'codex', label: 'Codex' }
+  ]);
+  assert.equal(panel.valueOf(agentSwitcher), 'claude');
+  assert.deepEqual(selectInputs, []);
+
+  await panel.select(agentSwitcher, 'codex');
+
+  assert.deepEqual(selectInputs, [{ provider: 'codex' }]);
+  // The status on screen is the one selectAgent answered with.
+  assert.ok(panel.find({ type: 'KeyValue', text: /Active Agent codex$/ }));
+  assert.equal(panel.valueOf(agentSwitcher), 'codex');
+  assert.ok(panel.find({ text: /Switched Orca Agent: codex/ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+  assert.deepEqual(host.refusals, []);
+});
+
+test('reports a failed agent switch as a notice and keeps the switcher usable', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': { ...sampleStatus, installedAgents, activeAgent },
+      'typwriter.selectAgent': () => {
+        throw new Error('agent not installed: codex');
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  await panel.select(agentSwitcher, 'codex');
+  assert.ok(panel.find({ text: /agent not installed: codex/ }));
+  // The agent on screen before the failure is untouched, and the switcher is usable again.
+  assert.ok(panel.find({ type: 'KeyValue', text: /Active Agent claude · claude-opus-5-5 · high/ }));
+  assert.equal(panel.find(agentSwitcher)?.disabled, false);
   assert.deepEqual(panel.errors, []);
   assert.deepEqual(panel.refusals, []);
 });

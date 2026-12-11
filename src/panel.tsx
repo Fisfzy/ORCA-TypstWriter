@@ -18,6 +18,7 @@ import {
   plugin,
   read,
   Row,
+  Select,
   Separator,
   set,
   shell,
@@ -179,6 +180,20 @@ async function handleBindFolder(path: string): Promise<void> {
   }
 }
 
+async function handleSelectAgent(provider: string): Promise<void> {
+  set(busyActionAtom, 'agent');
+  set(noticeAtom, null);
+  try {
+    const s = await plugin.request('typwriter.selectAgent', { provider });
+    set(statusAtom, s);
+    set(noticeAtom, { tone: 'success', text: `${tr('noticeSwitchedAgent')}${provider}` });
+  } catch (err) {
+    set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
+  } finally {
+    set(busyActionAtom, null);
+  }
+}
+
 async function handleCompile(): Promise<void> {
   set(busyActionAtom, 'compile');
   set(noticeAtom, null);
@@ -269,6 +284,7 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
   const compile = status.lastCompile;
   const agent = activeAgentLabel(status.activeAgent);
   const workspaces = status.orcaWorkspaces ?? [];
+  const agents = status.installedAgents ?? [];
   const info: KeyValueItem[] = [
     {
       label: tr('kvWorkbenchUrl'),
@@ -310,6 +326,20 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
             ) : null}
           </Row>
           <KeyValue items={info} />
+          {agents.length > 0 ? (
+            <Select
+              label={tr('labelSelectAgent')}
+              value={status.activeAgent?.provider ?? ''}
+              options={agents.map((a) => ({
+                value: a.id,
+                label: a.default ? `${a.name}${tr('agentDefaultSuffix')}` : a.name
+              }))}
+              disabled={busy !== null}
+              onChange={(v) => {
+                if (v) void handleSelectAgent(v);
+              }}
+            />
+          ) : null}
           <Row gap="xs" wrap>
             <Button variant="outline" size="sm" icon="refresh" disabled={busy !== null} onPress={handleSyncWorkspace}>
               {tr('btnSyncWorkspace')}

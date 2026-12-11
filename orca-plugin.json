@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "typwriter",
   "name": "Typwriter",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "Agent-friendly Typst paper-writing workbench for Orca — Markdown-level visual & source editing, live tinymist preview, native Orca Agent co-authoring, 7 built-in MCP tools, and zero-OMML Word (MathType) export.",
   "author": {
     "name": "Fisfzy",

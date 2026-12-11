@@ -23,6 +23,8 @@ export type ActiveAgentInfo = {
   reasoningEffort: string | null
 }
 
+export type InstalledAgentInfo = { id: string; name: string; default?: boolean };
+
 export type TypwriterStatus = {
   running: boolean
   port: number
@@ -42,6 +44,8 @@ export type TypwriterStatus = {
   /** Optional: a worker that predates them simply never sends them. */
   orcaWorkspaces?: OrcaWorkspaceInfo[]
   activeAgent?: ActiveAgentInfo
+  /** Agent CLIs Orca has installed, the choices of the sidebar agent switcher; empty when none is. */
+  installedAgents?: InstalledAgentInfo[]
   /** Whether the optional ~/.agents/skills/l2word-typst global skill is installed. */
   wordSkillInstalled?: boolean
   /** Current normalized locale tracked by the worker/host. */
@@ -114,6 +118,7 @@ declare module 'orca' {
     'typwriter.wordDoctor': { output: WordDoctorResult }
     'typwriter.deployWordSkill': { output: DeploySkillResult }
     'typwriter.removeWordSkill': { output: DeploySkillResult }
+    'typwriter.selectAgent': { input: { provider: string; model?: string | null }; output: TypwriterStatus }
   }
   interface PluginPanelEvents {
     'typwriter.state': TypwriterStatus

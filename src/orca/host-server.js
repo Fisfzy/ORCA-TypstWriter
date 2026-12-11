@@ -20,7 +20,6 @@ import { setOriginHint } from '../host/rpc.js';
 import { preparedPreviewHtml } from '../host/previewPage.js';
 import { Terminals } from '../host/term.js';
 import { LspHost } from '../host/lsp.js';
-import { AcpHost } from '../host/acp.js';
 import { appFilePath, injectIndex, readIndex, sendJson, serveFileBytes, serveStatic } from '../host/static.js';
 import { PreviewPageServer } from '../host/previewServer.js';
 import { createLogger } from '../host/log.js';
@@ -253,12 +252,19 @@ export class OrcaTypwriterHostServer {
     this.terminals = new Terminals(this.emit, binDir);
     this.watcher = new WorkspaceWatcher(this.emit, this.logger);
     this.lsp = new LspHost(binDir, this.emit, this.logger, join(dataRoot, 'lsp-children.json'));
-    this.acp = new AcpHost(this.emit, {
-      binDir,
-      command: 'dsh',
-      argsFor: () => ['--profile', 'acp'],
-      workspace: () => this.store.state?.activeRoot || null
-    });
+    // Legacy DSH ACP is retired in Orca: agents run through OrcaSessionManager. This inert stub only
+    // fills the `acp` slot the upstream dispatch expects, and never spawns `dsh`.
+    this.acp = {
+      detect: () => ({}),
+      start: async () => ({ ok: false, reason: 'orca-native' }),
+      prompt: async () => ({ ok: false, error: 'Legacy ACP disabled' }),
+      cancel: () => {},
+      answer: () => {},
+      setConfig: async () => ({}),
+      chats: async () => [],
+      openChat: async () => ({ ok: false }),
+      close: () => {}
+    };
     this.previewServer = new PreviewPageServer(this.logger);
     this.compiler = new TypstProjectCompiler({ binDir, logger: this.logger, store: this.store });
     this.installer = new TinymistInstaller({
@@ -515,6 +521,10 @@ export class OrcaTypwriterHostServer {
         else if (action === 'page') value = await this.orcaSession.page(body);
         else if (action === 'modelCatalog') value = await this.orcaSession.modelCatalog();
         else if (action === 'selectModel') value = await this.orcaSession.selectModel(body);
+        // Turn-diff bridges are optional on OrcaSessionManager: without one the workbench gets a harmless stub.
+        else if (action === 'turnDiff') value = typeof this.orcaSession.getLastTurnDiff === 'function' ? await this.orcaSession.getLastTurnDiff(body) : { ok: true, diff: null };
+        else if (action === 'revertTurn') value = typeof this.orcaSession.revertLastTurn === 'function' ? await this.orcaSession.revertLastTurn(body) : { ok: false, error: 'revertTurn unavailable' };
+        else if (action === 'openInOrca') value = typeof this.orcaSession.openInOrca === 'function' ? await this.orcaSession.openInOrca(body) : { ok: false, error: 'openInOrca unavailable' };
         else return sendJson(res, 404, { ok: false, error: `unknown session action: ${action}` });
         return sendJson(res, 200, { ok: true, value });
       } catch (e) {
