@@ -177,7 +177,8 @@ async function buildStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): 
     activeAgent,
     installedAgents,
     wordSkillInstalled: host.isWordSkillDeployed(),
-    locale: normalizeOrcaLocale(host.orcaLocale)
+    locale: normalizeOrcaLocale(host.orcaLocale),
+    theme: host.orcaTheme ?? undefined
   };
 }
 
@@ -189,8 +190,10 @@ async function pushStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): P
 
 async function applySettingsToHost(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): Promise<void> {
   const customBinDir = await readSetting<string>(orca, 'toolchainBinDir', '');
-  if (customBinDir && customBinDir.trim()) {
-    host.applyCustomBinDirs([customBinDir.trim()]);
+  const trimmed = typeof customBinDir === 'string' ? customBinDir.trim() : '';
+  host.setOrcaToolchainBinDir(trimmed);
+  if (trimmed) {
+    host.applyCustomBinDirs([trimmed]);
   }
 }
 
@@ -276,9 +279,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     preferredPort,
     extraBinDirs: customBinDir ? [customBinDir] : [],
     orcaLocale: systemLocale(),
+    onToolchainDirChange: async (dir: string) => {
+      try {
+        await orca.settings.set('toolchainBinDir', dir);
+      } catch {
+        /* ignore settings write errors in mock hosts */
+      }
+    },
     onLog: (msg: string) => orca.log(msg)
   });
   activeHost = host;
+
+  if (orca.host.has('editor.readTypography')) {
+    const typo = await orca.host.call('editor.readTypography').catch(() => null);
+    if (typo) {
+      host.setOrcaTypography(typo);
+    }
+  }
 
   await resolveFocusedOrcaWorkspace(orca);
 
@@ -305,8 +322,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (input?.locale && typeof input.locale === 'string') {
       host.setOrcaLocale(input.locale);
     }
+    if (input?.theme === 'light' || input?.theme === 'dark') {
+      host.setOrcaTheme(input.theme);
+    }
     await resolveFocusedOrcaWorkspace(orca);
     return toJson(await buildStatus(orca, host));
+  });
+
+  orca.panels.handle('typwriter.setTheme', async (input) => {
+    const colorScheme = input?.colorScheme === 'dark' || input?.colorScheme === 'light' ? input.colorScheme : null;
+    if (!colorScheme) {
+      throw new Error('colorScheme must be "light" or "dark"');
+    }
+    host.setOrcaTheme(colorScheme);
+    return toJson({ ok: true, colorScheme });
   });
 
   orca.panels.handle('typwriter.setLocale', async (input) => {
@@ -448,11 +477,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return s.boundWorkspace(ws.path);
   });
 
-  // ---- Orca workspace & settings events ----
+  // ---- Orca workspace, typography & settings events ----
   orca.events.on('workspace.changed', async () => {
     await resolveFocusedOrcaWorkspace(orca);
     await maybeAutoSync();
     await pushStatus(orca, host);
+  });
+
+  orca.events.on('editor.typography.changed', (typo) => {
+    host.setOrcaTypography(typo);
   });
 
   orca.settings.onDidChange(async () => {

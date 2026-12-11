@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -150,15 +150,40 @@ test('host-server enforces token auth, Host/Origin checks, Content-Type, and fas
     });
     assert.equal(badCtRes.status, 415);
 
-    // 5. Authenticated /typwriter/?token=... sets HttpOnly Strict cookie & injects zh-Hans locale
+    // 5. Authenticated /typwriter/?token=... sets HttpOnly Strict cookies, injects locale, and evicts stale cache once per rev
     const authPageRes = await fetch(`${base}/typwriter/?token=${srv.authToken}`);
     assert.equal(authPageRes.status, 200);
     const setCookie = authPageRes.headers.get('set-cookie') || '';
     assert.match(setCookie, /typwriter_session=/);
+    assert.match(setCookie, /typwriter_ui_rev=/);
     assert.match(setCookie, /HttpOnly/i);
     assert.match(setCookie, /SameSite=Strict/i);
+    assert.equal(authPageRes.headers.get('clear-site-data'), '"cache"');
     const authHtml = await authPageRes.text();
     assert.ok(authHtml.includes('window.__TYPWRITER_LOCALE__="zh-Hans"'));
+
+    const cookiePairs = (authPageRes.headers.getSetCookie?.() || [setCookie])
+      .map((c) => c.split(';')[0].trim())
+      .filter(Boolean)
+      .join('; ');
+    const secondPageRes = await fetch(`${base}/typwriter/`, {
+      headers: { cookie: cookiePairs }
+    });
+    assert.equal(secondPageRes.status, 200);
+    assert.equal(secondPageRes.headers.get('clear-site-data'), null);
+
+    // 5b. Hashed JS bundles use ETag no-cache (never immutable), while hashed binary assets stay immutable
+    const assetNames = await readdir(join(srv.appDir, 'assets'));
+    const jsAsset = assetNames.find((n) => /-[\w-]{8}\.js$/.test(n));
+    const wasmAsset = assetNames.find((n) => /-[\w-]{8}\.wasm$/.test(n));
+    assert.ok(jsAsset && wasmAsset);
+    const jsRes = await fetch(`${base}/typwriter/assets/${jsAsset}`);
+    assert.equal(jsRes.status, 200);
+    assert.equal(jsRes.headers.get('cache-control'), 'no-cache');
+    assert.ok(jsRes.headers.get('etag'));
+    const wasmRes = await fetch(`${base}/typwriter/assets/${wasmAsset}`, { method: 'HEAD' });
+    assert.equal(wasmRes.status, 200);
+    assert.match(wasmRes.headers.get('cache-control') || '', /immutable/);
 
     // 6. Authenticated RPC enforces workspace fence
     const okSettingsRes = await fetch(`${base}/typwriter/api/rpc`, {
@@ -213,6 +238,66 @@ test('host-server enforces token auth, Host/Origin checks, Content-Type, and fas
     const t0 = Date.now();
     await srv.close();
     assert.ok(Date.now() - t0 < 1000, 'server should close quickly without 2000ms timeout');
+  } finally {
+    await srv.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('host-server syncs Orca theme, editor typography, and toolchain directory', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'typwriter-sync-host-'));
+  const toolchainChanges = [];
+  const srv = new OrcaTypwriterHostServer({
+    dataRoot: dataDir,
+    preferredPort: 0,
+    locale: 'en-US',
+    onToolchainDirChange: (dir) => {
+      toolchainChanges.push(dir);
+    }
+  });
+
+  const rpc = async (base, fn, args = []) => {
+    const r = await fetch(`${base}/typwriter/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-typwriter-token': srv.authToken },
+      body: JSON.stringify({ fn, args })
+    });
+    return r.json();
+  };
+
+  try {
+    const info = await srv.start();
+    const base = info.baseUrl;
+
+    // 1. Theme sync injects window.__TYPWRITER_THEME__="dark"
+    srv.setOrcaTheme('dark');
+    const htmlRes = await fetch(`${base}/typwriter/?token=${srv.authToken}`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('window.__TYPWRITER_THEME__="dark"'));
+
+    // 2. Typography sync: wordWrap: 'off' -> sourceLineWrap: false, overridden by settings:set
+    srv.setOrcaTypography({ wordWrap: 'off' });
+    const s1 = await rpc(base, 'settings:get');
+    assert.equal(s1.ok, true);
+    assert.equal(s1.value.sourceLineWrap, false);
+
+    const setWrap = await rpc(base, 'settings:set', [{ sourceLineWrap: true }]);
+    assert.equal(setWrap.ok, true);
+    srv.setOrcaTypography({ wordWrap: 'off' });
+    const s2 = await rpc(base, 'settings:get');
+    assert.equal(s2.ok, true);
+    assert.equal(s2.value.sourceLineWrap, true);
+
+    // 3. Toolchain dir sync: setOrcaToolchainBinDir -> toolchainDirs[0], settings:set -> onToolchainDirChange
+    srv.setOrcaToolchainBinDir('/custom/typst/bin');
+    const s3 = await rpc(base, 'settings:get');
+    assert.equal(s3.ok, true);
+    assert.equal(s3.value.toolchainDirs?.[0], '/custom/typst/bin');
+
+    const setTc = await rpc(base, 'settings:set', [{ toolchainDirs: ['/next/bin'] }]);
+    assert.equal(setTc.ok, true);
+    assert.deepEqual(toolchainChanges, ['/next/bin']);
   } finally {
     await srv.close();
     await rm(dataDir, { recursive: true, force: true });

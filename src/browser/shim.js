@@ -2712,6 +2712,51 @@
     }
   });
 
+  // Orca 主题同步（light / dark）：当用户未在写作台手动锁定亮/暗色时，跟随 Orca 主题
+  function applyOrcaTheme(scheme) {
+    if (scheme !== 'dark' && scheme !== 'light') return;
+    window.__TYPWRITER_THEME__ = scheme;
+    try {
+      var rawLayout = localStorage.getItem('texpile:layout');
+      if (rawLayout) {
+        var layout = JSON.parse(rawLayout);
+        if (layout && (layout.theme === 'light' || layout.theme === 'dark')) return;
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    var root = document && document.documentElement;
+    if (!root) return;
+    root.setAttribute('data-mode', scheme);
+    root.classList.toggle('dark', scheme === 'dark');
+  }
+
+  var initialOrcaTheme =
+    window.__TYPWRITER_THEME__ ||
+    (window.__TEXPILE_BOOTSTRAP__ && window.__TEXPILE_BOOTSTRAP__.orcaTheme);
+  applyOrcaTheme(initialOrcaTheme);
+  if (document && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', function () {
+      applyOrcaTheme(
+        window.__TYPWRITER_THEME__ ||
+          (window.__TEXPILE_BOOTSTRAP__ && window.__TEXPILE_BOOTSTRAP__.orcaTheme)
+      );
+    });
+  }
+
+  on('orca:theme-changed', function (ev) {
+    if (ev && ev.colorScheme) {
+      window.__TYPWRITER_THEME__ = ev.colorScheme;
+      applyOrcaTheme(ev.colorScheme);
+    }
+  });
+
+  on('orca:typography-changed', function (ev) {
+    if (ev && typeof ev === 'object') {
+      window.__TYPWRITER_ORCA_TYPOGRAPHY__ = ev;
+    }
+  });
+
   // 宿主过期提示条：磁盘上的宿主代码已经更新，Orca 里跑的还是旧的（宿主代码只在加载插件时读一次）。
   // 这时界面是新的、宿主是旧的，新入口点了会报「未实现的通道」——所以把原因和办法直接摆在最上面。
   (function hostStaleNotice() {

@@ -24,7 +24,10 @@ export function createOrcaDispatch({
   allowedRoots,
   orcaSession,
   orcaEnv,
-  getLocale = () => 'en'
+  getLocale = () => 'en',
+  getOrcaTypography = () => null,
+  getOrcaToolchainBinDir = () => '',
+  onToolchainDirChange = null
 }) {
   const str = () => workerStrings(getLocale());
 
@@ -54,8 +57,24 @@ export function createOrcaDispatch({
   const effectiveSettings = async () => {
     const raw = (await store.getSettings()) || {};
     const uiLocale = raw.uiLocaleOverride && raw.uiLocale ? raw.uiLocale : normalizeOrcaLocale(getLocale());
-    return { ...raw, uiLocale };
+    const out = { ...raw, uiLocale };
+    const typo = getOrcaTypography?.();
+    if (!raw.sourceLineWrapOverride && typo && typeof typo.wordWrap === 'string') {
+      out.sourceLineWrap = typo.wordWrap !== 'off';
+    }
+    const orcaBin = String(getOrcaToolchainBinDir?.() || '').trim();
+    if (orcaBin) {
+      const existingDirs = Array.isArray(raw.toolchainDirs) ? raw.toolchainDirs : [];
+      const key = (d) => (process.platform === 'win32' ? String(d).trim().toLowerCase() : String(d).trim());
+      const orcaKey = key(orcaBin);
+      out.toolchainDirs = [
+        orcaBin,
+        ...existingDirs.filter((d) => typeof d === 'string' && d.trim() && key(d) !== orcaKey)
+      ];
+    }
+    return out;
   };
+  base.effectiveSettings = effectiveSettings;
 
   // ---- Workspace-confined fs:* handlers ----
   base.handlers['fs:scan'] = (root, exts) => scopedFs.fsScan(root, exts);
@@ -93,8 +112,19 @@ export function createOrcaDispatch({
   // ---- Settings / Bootstrap with Orca UI locale default ----
   base.handlers['settings:get'] = () => effectiveSettings();
   base.handlers['settings:set'] = (partial) => {
-    if (partial && typeof partial === 'object' && typeof partial.uiLocale === 'string') {
-      return store.setSettings({ ...partial, uiLocaleOverride: true });
+    if (partial && typeof partial === 'object') {
+      const next = { ...partial };
+      if (typeof partial.uiLocale === 'string') {
+        next.uiLocaleOverride = true;
+      }
+      if (typeof partial.sourceLineWrap === 'boolean') {
+        next.sourceLineWrapOverride = true;
+      }
+      if (Array.isArray(partial.toolchainDirs)) {
+        const firstDir = partial.toolchainDirs.find((d) => typeof d === 'string' && d.trim())?.trim() || '';
+        Promise.resolve(onToolchainDirChange?.(firstDir)).catch(() => {});
+      }
+      return store.setSettings(next);
     }
     return store.setSettings(partial);
   };

@@ -97,6 +97,22 @@ export async function mcpList(settings, { cli = { runOrcaJson } } = {}) {
   const seen = new Set();
   const out = [];
 
+  const r = await cli.runOrcaJson(['mcp', 'list'], { timeoutMs: 8_000 });
+  if (r.ok && Array.isArray(r.result?.servers)) {
+    for (const s of r.result.servers) {
+      const name = String(s?.name || '').trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      out.push({
+        name,
+        transport: s.transport || 'http',
+        url: s.transport === 'command' ? `orca-mcp://${name}` : String(s.url || `orca-mcp://${name}`),
+        token: '',
+        managedByOrca: true
+      });
+    }
+  }
+
   const stored = Array.isArray(settings?.mcpServers) ? settings.mcpServers : [];
   for (const s of stored) {
     if (!s || typeof s.name !== 'string' || typeof s.url !== 'string') continue;
@@ -110,20 +126,6 @@ export async function mcpList(settings, { cli = { runOrcaJson } } = {}) {
     });
   }
 
-  const r = await cli.runOrcaJson(['mcp', 'list'], { timeoutMs: 8_000 });
-  if (r.ok && Array.isArray(r.result?.servers)) {
-    for (const s of r.result.servers) {
-      const name = String(s?.name || '').trim();
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
-      out.push({
-        name,
-        url: s.transport === 'command' ? `orca-mcp://${name}` : String(s.url || `orca-mcp://${name}`),
-        token: '',
-        managedByOrca: true
-      });
-    }
-  }
   return out;
 }
 

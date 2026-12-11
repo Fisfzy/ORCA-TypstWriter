@@ -15,6 +15,7 @@ import {
   KeyValue,
   List,
   ListItem,
+  on,
   plugin,
   read,
   Row,
@@ -66,7 +67,10 @@ function activeAgentLabel(agent: TypwriterStatus['activeAgent']): string | null 
 
 async function refreshStatus(): Promise<void> {
   try {
-    const s = await plugin.request('typwriter.status', { locale: env.locale });
+    const s = await plugin.request('typwriter.status', {
+      locale: env.locale,
+      ...(env.theme?.colorScheme ? { theme: env.theme.colorScheme } : {})
+    });
     set(statusAtom, s);
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: `${tr('noticeWorkerError')}${String((err as Error)?.message || err)}` });
@@ -277,6 +281,13 @@ export function setup(ctx: PanelContext): void {
       set(statusAtom, next);
     })
   );
+  if (typeof on === 'function') {
+    ctx.subscriptions.push(
+      on('theme', ({ colorScheme }) => {
+        void plugin.request('typwriter.setTheme', { colorScheme }).catch(() => {});
+      })
+    );
+  }
   void refreshStatus();
 }
 

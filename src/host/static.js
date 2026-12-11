@@ -126,15 +126,15 @@ export function injectIndex(html, { bootstrap, base }) {
   return html.slice(0, at) + boot + shim + html.slice(at);
 }
 
-/** 构建工具带哈希的产物（assets/xxx-1QAgkK4.js）：内容变了文件名就变，可以放心长缓存 */
+/** 构建工具带哈希的产物（assets/xxx-1QAgkK4.*）：只对不可变二进制/字体/图片长缓存；JS/CSS 可被插件热修，统一走 ETag 304 协商 */
 const HASHED = /-[\w-]{8}(\.[\w]+)+$/;
-/** 没带哈希的文件（index.html、shim.js、theme-init.js）：每次拿 ETag 来问，没变就 304 */
+const IMMUTABLE_EXTS = new Set(['.wasm', '.woff', '.woff2', '.ttf', '.otf', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ico']);
+/** 没带哈希的文件及 JS/CSS：每次拿 ETag 来问，没变就 304 */
 const NO_CACHE = 'no-cache';
 const IMMUTABLE = 'public, max-age=31536000, immutable';
 
 /**
- * 送一个静态文件。带哈希的产物长缓存；其余按 ETag 协商，304 时不重传正文。
- * 切回写作台要重新取九十多个文件，没有缓存头就等于每次整份重下。
+ * 送一个静态文件。带哈希的二进制产物长缓存；JS/CSS 与其余文件按 ETag 协商，304 时不重传正文。
  */
 export async function serveStatic(req, res, filePath) {
   const st = await stat(filePath).catch(() => null);
@@ -145,7 +145,7 @@ export async function serveStatic(req, res, filePath) {
   const etag = `"${Math.round(st.mtimeMs)}-${st.size}"`;
   const headers = {
     'content-type': typeOf(filePath),
-    'cache-control': HASHED.test(filePath) ? IMMUTABLE : NO_CACHE,
+    'cache-control': HASHED.test(filePath) && IMMUTABLE_EXTS.has(extname(filePath).toLowerCase()) ? IMMUTABLE : NO_CACHE,
     etag
   };
   if (req?.headers?.['if-none-match'] === etag) {

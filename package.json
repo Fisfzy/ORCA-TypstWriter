@@ -1,6 +1,6 @@
 {
   "name": "orca-typstwriter",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "private": true,
   "type": "module",
   "description": "Typwriter: Typst academic paper-writing workbench plugin for Orca.",

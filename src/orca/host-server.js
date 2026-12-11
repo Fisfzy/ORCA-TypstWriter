@@ -42,6 +42,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(HERE, '..', '..');
 const BASE = '/typwriter';
 const SESSION_COOKIE = 'typwriter_session';
+const UI_REV_COOKIE = 'typwriter_ui_rev';
 
 function sanitizePdfName(raw) {
   const base = String(raw || '')
@@ -127,10 +128,10 @@ h1{margin:0 0 10px;font-size:18px}p{margin:0;color:#9ca3af}</style></head>
 <body><main><h1>${escapeHtml(s.lockedTitle)}</h1><p>${escapeHtml(s.lockedBody)}</p></main></body></html>`;
 }
 
-/** Inject session token + Orca locale + bootstrap into Typwriter index.html safely. */
-function injectOrcaIndex(html, { bootstrap, base, token, locale }) {
+/** Inject session token + Orca locale + theme + bootstrap into Typwriter index.html safely. */
+function injectOrcaIndex(html, { bootstrap, base, token, locale, theme }) {
   const safeJson = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
-  const injected = `<script>window.__TYPWRITER_TOKEN__=${safeJson(token)};window.__TYPWRITER_LOCALE__=${safeJson(locale)};</script>`;
+  const injected = `<script>window.__TYPWRITER_TOKEN__=${safeJson(token)};window.__TYPWRITER_LOCALE__=${safeJson(locale)};window.__TYPWRITER_THEME__=${safeJson(theme ?? null)};</script>`;
   const withBoot = injectIndex(html, { bootstrap, base });
   const at = withBoot.indexOf('<script');
   if (at < 0) return withBoot.replace('</head>', `${injected}</head>`);
@@ -204,6 +205,8 @@ export class OrcaTypwriterHostServer {
     preferredPort = 24780,
     extraBinDirs = [],
     locale = process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || 'en',
+    orcaTheme = null,
+    onToolchainDirChange = null,
     cli = { runOrcaJson },
     onLog = null
   } = {}) {
@@ -213,6 +216,10 @@ export class OrcaTypwriterHostServer {
     this.preferredPort = preferredPort;
     this.extraBinDirs = extraBinDirs;
     this.orcaLocale = locale;
+    this.orcaTheme = orcaTheme === 'dark' || orcaTheme === 'light' ? orcaTheme : null;
+    this.orcaTypography = null;
+    this.orcaToolchainBinDir = Array.isArray(extraBinDirs) && extraBinDirs[0] ? String(extraBinDirs[0]).trim() : '';
+    this.onToolchainDirChange = onToolchainDirChange;
     this.onLog = onLog;
 
     this.authToken = randomBytes(32).toString('hex');
@@ -301,7 +308,15 @@ export class OrcaTypwriterHostServer {
       allowedRoots: () => this.#allowedRoots(),
       orcaSession: this.orcaSession,
       orcaEnv,
-      getLocale: () => this.orcaLocale
+      getLocale: () => this.orcaLocale,
+      getOrcaTypography: () => this.orcaTypography,
+      getOrcaToolchainBinDir: () => this.orcaToolchainBinDir,
+      onToolchainDirChange: async (dir) => {
+        this.setOrcaToolchainBinDir(dir);
+        if (typeof this.onToolchainDirChange === 'function') {
+          await this.onToolchainDirChange(dir);
+        }
+      }
     });
 
     this.server = null;
@@ -318,6 +333,28 @@ export class OrcaTypwriterHostServer {
         this.emit('orca:locale-changed', { locale: nextMapped });
         this.store.setSettings({ uiLocaleOverride: false }).catch(() => {});
       }
+    }
+  }
+
+  setOrcaTheme(colorScheme) {
+    if ((colorScheme === 'light' || colorScheme === 'dark') && colorScheme !== this.orcaTheme) {
+      this.orcaTheme = colorScheme;
+      this.emit('orca:theme-changed', { colorScheme });
+    }
+  }
+
+  setOrcaTypography(typo) {
+    if (typo && typeof typo === 'object') {
+      this.orcaTypography = typo;
+      this.emit('orca:typography-changed', typo);
+    }
+  }
+
+  setOrcaToolchainBinDir(dir) {
+    const clean = String(dir || '').trim();
+    this.orcaToolchainBinDir = clean;
+    if (clean) {
+      augmentProcessPath([clean]);
     }
   }
 
@@ -654,12 +691,16 @@ export class OrcaTypwriterHostServer {
       }
 
       const activeRoot = await this.store.getActiveRoot();
-      const rawSettings = (await this.store.getSettings()) || {};
       const mappedLocale = normalizeOrcaLocale(this.orcaLocale);
-      const settings = {
-        ...rawSettings,
-        uiLocale: rawSettings.uiLocaleOverride && rawSettings.uiLocale ? rawSettings.uiLocale : mappedLocale
-      };
+      const settings = this.dispatch.effectiveSettings
+        ? await this.dispatch.effectiveSettings()
+        : await (async () => {
+            const rawSettings = (await this.store.getSettings()) || {};
+            return {
+              ...rawSettings,
+              uiLocale: rawSettings.uiLocaleOverride && rawSettings.uiLocale ? rawSettings.uiLocale : mappedLocale
+            };
+          })();
 
       const qRoot = url.searchParams.get('root');
       let open = activeRoot ? { kind: 'folder', path: activeRoot } : null;
@@ -672,17 +713,35 @@ export class OrcaTypwriterHostServer {
       if (html === null) {
         return sendJson(res, 500, { error: 'app/index.html missing' });
       }
+      const uiRev = hostBuild();
+      const cookies = parseCookies(req.headers.cookie);
       const out = injectOrcaIndex(html, {
-        bootstrap: { open, settings, hostBuild: hostBuild(), hostStale: await hostStale() },
+        bootstrap: {
+          open,
+          settings,
+          orcaTheme: this.orcaTheme,
+          orcaTypography: this.orcaTypography,
+          hostBuild: uiRev,
+          hostStale: await hostStale()
+        },
         base: `${BASE}/`,
         token: this.authToken,
-        locale: mappedLocale
+        locale: mappedLocale,
+        theme: this.orcaTheme
       });
-      res.writeHead(200, {
+      const headers = {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
-        'set-cookie': `${SESSION_COOKIE}=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=${BASE}`
-      });
+        'set-cookie': [
+          `${SESSION_COOKIE}=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=${BASE}`,
+          `${UI_REV_COOKIE}=${encodeURIComponent(uiRev)}; HttpOnly; SameSite=Strict; Path=${BASE}`
+        ]
+      };
+      // Evict any previously cached immutable JS chunks whenever the host/UI build revision changes.
+      if (cookies[UI_REV_COOKIE] !== uiRev) {
+        headers['clear-site-data'] = '"cache"';
+      }
+      res.writeHead(200, headers);
       return res.end(out);
     }
 

@@ -50,6 +50,8 @@ export type TypwriterStatus = {
   wordSkillInstalled?: boolean
   /** Current normalized locale tracked by the worker/host. */
   locale?: string
+  /** Current Orca color scheme tracked by the worker/host. */
+  theme?: 'light' | 'dark'
 }
 
 export type OpenWorkbenchResult = {
@@ -106,8 +108,9 @@ export type DeploySkillResult = {
 
 declare module 'orca' {
   interface PluginRequests {
-    'typwriter.status': { input?: { locale?: string }; output: TypwriterStatus }
+    'typwriter.status': { input?: { locale?: string; theme?: 'light' | 'dark' }; output: TypwriterStatus }
     'typwriter.setLocale': { input: { locale: string }; output: { ok: boolean; locale: string } }
+    'typwriter.setTheme': { input: { colorScheme: 'light' | 'dark' }; output: { ok: boolean; colorScheme: 'light' | 'dark' } }
     'typwriter.openWorkbench': { input?: { root?: string }; output: OpenWorkbenchResult }
     'typwriter.syncWorkspace': { output: TypwriterStatus }
     'typwriter.bindFolder': { input: { path: string }; output: TypwriterStatus }
