@@ -65,6 +65,121 @@ function activeAgentLabel(agent: TypwriterStatus['activeAgent']): string | null 
   return [agent.provider, agent.model, agent.reasoningEffort].filter(Boolean).join(' · ');
 }
 
+/** One item of the Word doctor's verdict; `id` is the field path inside the doctor's report. */
+type DoctorCheck = { id: string; label?: string; ok: boolean };
+type DoctorDetails = { checks: DoctorCheck[]; blockers: { id: string; message?: string }[] };
+
+/** Localized names of the doctor's items; an id the panel does not know falls back to the host's label. */
+const DOCTOR_CHECK_KEYS: Record<string, PanelMessageKey> = {
+  'mathType.dir': 'doctorCheckMathtype',
+  'mathType.prog_id': 'doctorCheckProgid',
+  'mathType.addin_dotm': 'doctorCheckAddinTemplate',
+  'word.registered': 'doctorCheckWord',
+  'word.addin': 'doctorCheckWordAddin',
+  'deps.lxml': 'doctorCheckLxml',
+  'deps.python-docx': 'doctorCheckPythonDocx',
+  'deps.pywin32': 'doctorCheckPywin32',
+  'tools.pandoc': 'doctorCheckPandoc'
+};
+
+const objectOf = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+
+/**
+ * The same rules the host applies to the report (src/host/wordexport.js#evaluateDoctorReport), for a
+ * worker that sends only `report`: `doctor.py --json` exits 0 even with Word / MathType / pandoc
+ * missing, so neither the exit code nor the `blocked` flag beside the report can be trusted.
+ */
+function doctorChecksOfReport(report: Record<string, unknown>): DoctorCheck[] {
+  const mathType = objectOf(report.mathType);
+  const word = objectOf(report.word);
+  const deps = objectOf(report.deps);
+  const tools = objectOf(report.tools);
+  // Another interpreter with win32com + lxml + docx can run the pipeline, so pywin32 here is not fatal
+  const otherReady = (Array.isArray(report.interpreters) ? report.interpreters : []).some(
+    (i) => objectOf(i).ready === true
+  );
+  const flag = (id: string, ok: unknown): DoctorCheck => ({ id, ok: Boolean(ok) });
+  return [
+    flag('mathType.dir', mathType.dir),
+    flag('mathType.prog_id', mathType.prog_id),
+    flag('mathType.addin_dotm', mathType.addin_dotm),
+    flag('word.registered', word.registered),
+    flag('word.addin', word.addin),
+    flag('deps.lxml', deps.lxml),
+    flag('deps.python-docx', deps['python-docx']),
+    flag('deps.pywin32', deps.pywin32 || otherReady),
+    flag('tools.pandoc', tools.pandoc)
+  ];
+}
+
+/**
+ * The doctor's per-item results, read defensively: `protocol.ts` only types `report`, so `checks` /
+ * `blockers` are untyped extras that a worker predating them never sends — then they are derived
+ * from `report`. Nothing to show when there is neither.
+ */
+function doctorDetailsOf(doctor: WordDoctorResult): DoctorDetails {
+  const extra = doctor as WordDoctorResult & { checks?: unknown; blockers?: unknown };
+  const checks: DoctorCheck[] = Array.isArray(extra.checks)
+    ? extra.checks.flatMap((c) => {
+        const { id, label, ok } = objectOf(c);
+        return typeof id === 'string' && id
+          ? [{ id, ...(typeof label === 'string' ? { label } : {}), ok: ok === true }]
+          : [];
+      })
+    : doctor.report && typeof doctor.report === 'object'
+      ? doctorChecksOfReport(doctor.report)
+      : [];
+  const blockers = (Array.isArray(extra.blockers) ? extra.blockers : []).flatMap((b) => {
+    const { id, message } = objectOf(b);
+    return typeof id === 'string' && id ? [{ id, ...(typeof message === 'string' ? { message } : {}) }] : [];
+  });
+  return { checks, blockers };
+}
+
+function doctorCheckLabel(check: DoctorCheck): string {
+  const key = DOCTOR_CHECK_KEYS[check.id];
+  return key ? tr(key) : (check.label ?? check.id);
+}
+
+/** The doctor's answer inside the Word card: one line per item, then a verdict naming what is missing. */
+function WordDoctorView(doctor: WordDoctorResult) {
+  const { checks, blockers } = doctorDetailsOf(doctor);
+  const failed = new Set([...checks.filter((c) => !c.ok).map((c) => c.id), ...blockers.map((b) => b.id)]);
+  const healthy = doctor.ok && doctor.blocked !== true && failed.size === 0;
+  const failedNames = checks.filter((c) => failed.has(c.id)).map(doctorCheckLabel);
+  for (const b of blockers) {
+    if (!checks.some((c) => c.id === b.id)) failedNames.push(b.message ?? b.id);
+  }
+  const body = !doctor.ok
+    ? (doctor.error ?? tr('doctorWarnBody'))
+    : healthy
+      ? tr('doctorOkBody')
+      : failedNames.length
+        ? `${tr('doctorMissingPrefix')}${failedNames.join(tr('doctorListSeparator'))}`
+        : tr('doctorWarnBody');
+  return (
+    <Stack gap="sm">
+      {checks.length > 0 ? (
+        <KeyValue
+          label={tr('doctorChecksLabel')}
+          items={checks.map((c) => ({
+            label: doctorCheckLabel(c),
+            value: tr(failed.has(c.id) ? 'doctorItemMissing' : 'doctorItemOk'),
+            tone: failed.has(c.id) ? 'danger' : 'success'
+          }))}
+        />
+      ) : null}
+      <Callout
+        tone={!doctor.ok ? 'danger' : healthy ? 'success' : 'warning'}
+        title={doctor.ok && healthy ? tr('doctorReadyTitle') : tr('doctorWarnTitle')}
+      >
+        <Text size="xs">{body}</Text>
+      </Callout>
+    </Stack>
+  );
+}
+
 async function refreshStatus(): Promise<void> {
   try {
     const s = await plugin.request('typwriter.status', {
@@ -161,6 +276,23 @@ async function handlePickFolder(): Promise<void> {
     }
   } catch (err) {
     set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
+  } finally {
+    set(busyActionAtom, null);
+  }
+}
+
+async function handleOpenOrcaDiff(): Promise<void> {
+  set(busyActionAtom, 'diff');
+  set(noticeAtom, null);
+  try {
+    const res = await plugin.request('typwriter.openOrcaDiff');
+    if (res.ok) {
+      set(noticeAtom, { tone: 'success', text: tr('noticeOpenedDiff') });
+    } else {
+      set(noticeAtom, { tone: 'warning', text: `${tr('noticeDiffFailed')}${res.error ?? 'unavailable'}` });
+    }
+  } catch (err) {
+    set(noticeAtom, { tone: 'danger', text: `${tr('noticeDiffFailed')}${String((err as Error)?.message || err)}` });
   } finally {
     set(busyActionAtom, null);
   }
@@ -315,6 +447,9 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
       code: Boolean(status.mainFile)
     }
   ];
+  if (status.orcaWorkspaceBranch) {
+    info.push({ label: tr('kvBranch'), value: status.orcaWorkspaceBranch, code: true });
+  }
   if (agent) info.push({ label: tr('kvActiveAgent'), value: agent, tone: 'accent' });
   return (
     <Stack gap="md">
@@ -358,6 +493,15 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
             <Button variant="ghost" size="sm" icon="folder" disabled={busy !== null} onPress={handlePickFolder}>
               {tr('btnBrowseFolder')}
             </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              icon="branch"
+              disabled={busy !== null || !status.activeRoot}
+              onPress={handleOpenOrcaDiff}
+            >
+              {tr('btnOrcaDiff')}
+            </Button>
           </Row>
         </Stack>
       </Card>
@@ -369,7 +513,7 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
               <ListItem
                 key={w.id}
                 title={w.name}
-                description={w.path}
+                description={w.branch ? `${w.path} · ${w.branch}` : w.path}
                 icon="folder"
                 current={samePath(w.path, status.activeRoot)}
                 disabled={busy !== null}
@@ -558,16 +702,7 @@ function ToolchainTab(
               </Button>
             )}
           </Row>
-          {doctor ? (
-            <Callout
-              tone={doctor.ok && !doctor.blocked ? 'success' : 'warning'}
-              title={doctor.ok && !doctor.blocked ? tr('doctorReadyTitle') : tr('doctorWarnTitle')}
-            >
-              <Text size="xs">
-                {doctor.error ?? (doctor.blocked ? tr('doctorWarnBody') : tr('doctorOkBody'))}
-              </Text>
-            </Callout>
-          ) : null}
+          {doctor ? WordDoctorView(doctor) : null}
           {skillRes ? (
             <Callout
               tone={skillRes.ok ? 'success' : 'danger'}

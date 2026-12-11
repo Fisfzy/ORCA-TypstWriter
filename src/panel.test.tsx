@@ -1,9 +1,18 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing';
 import * as panelModule from './panel';
-import type { TypwriterStatus } from './protocol';
+import type { TypwriterStatus, WordDoctorResult } from './protocol';
 
 let panel: TestPanel | undefined;
 afterEach(() => panel?.unmount());
+
+/** The Word doctor's per-item list: the KeyValue holding rows marked Ready or Missing. */
+function doctorRows(panel: TestPanel): { label: string; value: string; tone?: string }[] | undefined {
+  const found = panel.findAll({ type: 'KeyValue' }).find((el) => {
+    const items: unknown = el.props.items;
+    return Array.isArray(items) && items.some((i) => i?.value === 'Missing' || i?.value === 'Ready');
+  });
+  return found?.props.items as { label: string; value: string; tone?: string }[] | undefined;
+}
 
 const sampleStatus = {
   running: true,
@@ -266,4 +275,151 @@ test('adapts UI language to Orca locale (zh-CN) and exposes global skill removal
   assert.ok(panel.find({ text: /已卸载全局技能/ }));
   assert.deepEqual(panel.errors, []);
   assert.deepEqual(panel.refusals, []);
+});
+
+test('shows the Word doctor result per item and names what is missing', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      // doctor.py --json exits 0 with pieces missing, so neither the exit code nor a `blocked` flag
+      // beside the report says anything: the verdict has to come from the report itself
+      'typwriter.wordDoctor': {
+        ok: true,
+        report: {
+          mathType: { dir: null, prog_id: null, addin_dotm: null },
+          word: { registered: true, version: 'Word.Application.16', addin: false },
+          deps: { pywin32: true, lxml: true, 'python-docx': true, PyMuPDF: false },
+          interpreters: [],
+          tools: { pandoc: null }
+        }
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  await panel.press({ role: 'button', text: /Run Doctor/ });
+
+  // Every item gets its own row; the optional PyMuPDF is not one of them.
+  const rows = doctorRows(panel);
+  assert.deepEqual(
+    rows?.map((r) => `${r.label} ${r.value}`),
+    [
+      'MathType install Missing',
+      'Equation.DSMT4 registration Missing',
+      'MathType add-in template Missing',
+      'Desktop Word Ready',
+      'Word STARTUP add-in Missing',
+      'Python lxml Ready',
+      'python-docx Ready',
+      'pywin32 Ready',
+      'pandoc Missing'
+    ]
+  );
+  assert.deepEqual(
+    rows?.filter((r) => r.tone === 'danger').map((r) => r.label),
+    ['MathType install', 'Equation.DSMT4 registration', 'MathType add-in template', 'Word STARTUP add-in', 'pandoc']
+  );
+  // The verdict lists the missing items instead of a generic warning.
+  assert.ok(
+    panel.find({
+      text: /Missing: MathType install, Equation\.DSMT4 registration, MathType add-in template, Word STARTUP add-in, pandoc/
+    })
+  );
+  assert.equal(panel.find({ text: /Word \+ MathType ready/ }), null);
+  assert.equal(panel.find({ text: /Some dependencies are missing/ }), null);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('renders the checks the host evaluated, with a ready environment and an item the panel does not know', async () => {
+  // `checks` / `blockers` are extras protocol.ts does not type, so they are declared beside the typed result.
+  const evaluated: WordDoctorResult & { checks: unknown; blockers: unknown } = {
+    ok: true,
+    blocked: false,
+    checks: [
+      { id: 'mathType.dir', label: 'MathType', ok: true },
+      { id: 'mathType.prog_id', label: 'Equation.DSMT4 ProgID', ok: true },
+      { id: 'mathType.addin_dotm', label: 'MathType Commands add-in', ok: true },
+      { id: 'word.registered', label: 'Microsoft Word', ok: true },
+      { id: 'word.addin', label: 'Word STARTUP add-in', ok: true },
+      { id: 'deps.lxml', label: 'Python lxml', ok: true },
+      { id: 'deps.python-docx', label: 'python-docx', ok: true },
+      // Missing here but satisfied by another interpreter: the host has already made that call.
+      { id: 'deps.pywin32', label: 'pywin32', ok: true },
+      { id: 'tools.pandoc', label: 'pandoc', ok: true },
+      { id: 'vendor.future', label: 'Vendor plugin', ok: true }
+    ],
+    blockers: []
+  };
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      'typwriter.wordDoctor': () => evaluated
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  await panel.press({ role: 'button', text: /Run Doctor/ });
+
+  const rows = doctorRows(panel);
+  assert.equal(rows?.length, 10);
+  assert.ok(rows?.every((r) => r.value === 'Ready' && r.tone === 'success'));
+  // Known ids are named in the panel's language; an unknown one keeps the label the host sent.
+  assert.ok(rows?.some((r) => r.label === 'Desktop Word'));
+  assert.ok(rows?.some((r) => r.label === 'Vendor plugin'));
+  assert.ok(panel.find({ text: /Word \+ MathType ready/ }));
+  assert.ok(panel.find({ text: /All checks passed\./ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('reports a Word doctor that could not run as a failure, without any check rows', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      'typwriter.wordDoctor': { ok: false, error: 'python 不可用（ENOENT）' }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  await panel.press({ role: 'button', text: /Run Doctor/ });
+
+  assert.equal(doctorRows(panel), undefined);
+  assert.ok(panel.find({ text: /python 不可用（ENOENT）/ }));
+  assert.equal(panel.find({ text: /All checks passed\./ }), null);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('shows Orca worktree branch and opens Orca Diff on button press', async () => {
+  let diffCalls = 0;
+  const host = mockHost({
+    requests: {
+      'typwriter.status': {
+        ...sampleStatus,
+        orcaWorkspaceBranch: 'feat/paper-draft',
+        orcaWorkspaces: [
+          { id: 'ws-1', name: 'demo', path: '/papers/demo', kind: 'worktree', branch: 'feat/paper-draft' }
+        ]
+      },
+      'typwriter.openOrcaDiff': () => {
+        diffCalls += 1;
+        return { ok: true };
+      }
+    }
+  });
+
+  panel = await mount(panelModule, { host });
+  assert.ok(panel.find({ type: 'KeyValue', text: /Branch feat\/paper-draft/ }));
+  assert.ok(panel.find({ ...workspaceRow('demo'), text: /\/papers\/demo · feat\/paper-draft/ }));
+
+  await panel.press({ role: 'button', text: /Orca Diff/ });
+  assert.equal(diffCalls, 1);
+  assert.ok(panel.find({ text: /Opened changed files diff in Orca\./ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+  assert.deepEqual(host.refusals, []);
 });

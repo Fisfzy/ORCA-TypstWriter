@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { toolEnv } from './programs.js';
+import { buildToolEnv, extraDirsOf } from './programs.js';
 
 const EMIT_BUFFER_LIMIT = 200_000;
 
@@ -38,11 +38,13 @@ function resolveShell() {
 export class Terminals {
   /**
    * @param emit (channel, payload) => void  单向下发（SSE）
-   * @param binDir 我们自带的 typst/tinymist 目录，加到 PATH 前面
+   * @param binDir 我们自带的 typst/tinymist 目录
+   * @param opts.getExtraDirs 可选：() => string[] 用户配置的工具目录，每执行一条命令前现问
    */
-  constructor(emit, binDir) {
+  constructor(emit, binDir, { getExtraDirs } = {}) {
     this.emit = emit;
     this.binDir = binDir;
+    this.getExtraDirs = getExtraDirs;
     this.sessions = new Map();
     this.shell = resolveShell();
   }
@@ -57,7 +59,8 @@ export class Terminals {
       join(sysRoot, 'System32', 'Wbem'),
       sysRoot
     ].filter((d) => existsSync(d)) : [];
-    const env = toolEnv(this.binDir, sysDirs);
+    // PATH 每次都按当前的工具目录设置现拼：用户加了/删了目录，下一条命令立刻生效
+    const env = buildToolEnv({ binDir: this.binDir, extraDirs: extraDirsOf(this.getExtraDirs), windowsDirs: sysDirs });
     delete env.NoDefaultCurrentDirectoryInExePath;
     return env;
   }

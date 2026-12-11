@@ -96,7 +96,11 @@
       openInOrcaBtn: '查看 Orca 会话 ID',
       copiedOrcaId: '已复制 Orca 会话 ID：{id}',
       noOrcaSessionYet: '当前对话尚未发送消息，发送首条消息后会在 Orca 中创建会话。',
-      closeBtn: '关闭'
+      closeBtn: '关闭',
+      orcaDiffBtn: 'Orca 对比',
+      orcaDiffTitle: '在 Orca 原生 Diff 标签页中打开所有改动的文件',
+      orcaDiffFileTitle: '在 Orca 原生 Diff 标签页中查看这个文件的改动',
+      orcaDiffFailed: '无法在 Orca 中打开 Diff：{err}'
     },
     'zh-Hant': {
       hostNeedsRestart: '此功能需要更新後的宿主程式碼：請重啟 Orca，或在「外掛」頁將 Typwriter 關閉後再開啟。',
@@ -150,7 +154,11 @@
       openInOrcaBtn: '查看 Orca 工作階段 ID',
       copiedOrcaId: '已複製 Orca 工作階段 ID：{id}',
       noOrcaSessionYet: '目前對話尚未傳送訊息，傳送第一則訊息後會在 Orca 中建立工作階段。',
-      closeBtn: '關閉'
+      closeBtn: '關閉',
+      orcaDiffBtn: 'Orca 對比',
+      orcaDiffTitle: '在 Orca 原生 Diff 分頁中開啟所有變更的檔案',
+      orcaDiffFileTitle: '在 Orca 原生 Diff 分頁中查看這個檔案的變更',
+      orcaDiffFailed: '無法在 Orca 中開啟 Diff：{err}'
     },
     de: {
       hostNeedsRestart: 'Diese Funktion erfordert neu geladenen Host-Code: Bitte starten Sie Orca neu oder laden Sie Typwriter unter Plugins neu.',
@@ -204,7 +212,11 @@
       openInOrcaBtn: 'Orca-Sitzungs-ID anzeigen',
       copiedOrcaId: 'Orca-Sitzungs-ID kopiert: {id}',
       noOrcaSessionYet: 'Noch keine Orca-Sitzung – nach der ersten Nachricht wird eine erstellt.',
-      closeBtn: 'Schließen'
+      closeBtn: 'Schließen',
+      orcaDiffBtn: 'Orca-Diff',
+      orcaDiffTitle: 'Alle geänderten Dateien im nativen Diff-Tab von Orca öffnen',
+      orcaDiffFileTitle: 'Änderungen dieser Datei im nativen Diff-Tab von Orca anzeigen',
+      orcaDiffFailed: 'Diff konnte in Orca nicht geöffnet werden: {err}'
     },
     'pt-BR': {
       hostNeedsRestart: 'Este recurso requer código de host atualizado: reinicie o Orca ou recarregue o Typwriter na aba Plugins.',
@@ -258,7 +270,11 @@
       openInOrcaBtn: 'Ver ID da sessão do Orca',
       copiedOrcaId: 'ID da sessão do Orca copiado: {id}',
       noOrcaSessionYet: 'Ainda não há sessão do Orca — envie a primeira mensagem para criá-la.',
-      closeBtn: 'Fechar'
+      closeBtn: 'Fechar',
+      orcaDiffBtn: 'Diff no Orca',
+      orcaDiffTitle: 'Abrir todos os arquivos alterados na aba de diff nativa do Orca',
+      orcaDiffFileTitle: 'Ver as alterações deste arquivo na aba de diff nativa do Orca',
+      orcaDiffFailed: 'Não foi possível abrir o diff no Orca: {err}'
     },
     en: {
       hostNeedsRestart: 'This feature requires updated host code: restart Orca or reload Typwriter in Plugins.',
@@ -312,7 +328,11 @@
       openInOrcaBtn: 'Orca Session Info',
       copiedOrcaId: 'Copied Orca session ID: {id}',
       noOrcaSessionYet: 'No Orca session yet — send a first message to create it.',
-      closeBtn: 'Close'
+      closeBtn: 'Close',
+      orcaDiffBtn: 'Orca Diff',
+      orcaDiffTitle: "Open every changed file in Orca's native diff tab",
+      orcaDiffFileTitle: "Show this file's changes in Orca's native diff tab",
+      orcaDiffFailed: 'Could not open the diff in Orca: {err}'
     }
   };
 
@@ -406,8 +426,10 @@
   //  - IDEMPOTENT：只读且可重复的通道，超时后重试一次；
   //  - 其余（写入类）：超时就报错，不重发——上一次其实还在跑，重发会把一件事做两遍
   //    （润色因此报过「上一次润色还在进行」，文件操作也会重复）。
-  var PATIENT = /^(acp:|agent:|dialog:|wordExport:|toolchain:probe|typst:(compile|resolve|lsp:start|preview:prepare|tinymist:(install|remove))|terminal:spawn|update:check)/;
-  var IDEMPOTENT = /^(fs:(read|stat|tree|treeScan|scan|probe|search|realRelative)|settings:get|window:bootstrap|shell:revealItem|terminal:available|typst:(packageFiles|tinymist:status)|acp:(detect|chats|config)|agent:(detect|listSkills|listPlugins|modelInfo|permissionGet|mcpList|zoteroToken)|git:(status|show|identity)|debug:log)/;
+  // git：联网的（fetch/sync/publish/combine/clone）与会跑钩子、过滤器（Git LFS）、gpg 签名的写操作都可能远超 15s，
+  // 归 PATIENT（宿主那头的 git 自带超时）；只读的 git 查询可以安全重试，归 IDEMPOTENT。
+  var PATIENT = /^(acp:|agent:|dialog:|wordExport:|orca:|toolchain:probe|typst:(compile|resolve|lsp:start|preview:prepare|tinymist:(install|remove))|terminal:spawn|update:check|git:(fetch|fetchQuiet|sync|publish|combine|clone)|git:(finishCombine|cancelCombine|keepSide|commit|restore|switch|stage|unstage|discard|init|trustRepo|setIdentity|addRemote)$)/;
+  var IDEMPOTENT = /^(fs:(read|stat|tree|treeScan|scan|probe|search|realRelative)|settings:get|window:bootstrap|shell:revealItem|terminal:available|typst:(packageFiles|tinymist:status)|acp:(detect|chats|config)|agent:(detect|listSkills|listPlugins|modelInfo|permissionGet|mcpList|zoteroToken)|git:(status|show|showAt|fileAt|log|changesIn|changesSince|branches|remotes|identity|restoreInTheWay|recheck)|debug:log)/;
   function invoke(fn) {
     var args = Array.prototype.slice.call(arguments, 1);
     var patient = PATIENT.test(fn);
@@ -1252,6 +1274,110 @@
       });
     },
 
+    // ---- Git：源代码管理面板、文件树徽标与历史 ----
+    // 参数顺序与 Texpile electron/preload.ts 完全一致（应用包按它编译）；宿主是 src/orca/orca-git.js 的沙箱引擎：
+    // 根目录与每个文件路径都限制在已打开的工作区内（越界即 EACCES），分支名 / 版本号 / 远端名先校验再进 argv。
+    gitStatus: function (root) {
+      return invoke('git:status', root);
+    },
+    gitShow: function (path) {
+      return invoke('git:show', path);
+    },
+    gitShowAt: function (path, ref) {
+      return invoke('git:showAt', path, ref);
+    },
+    gitFileAt: function (root, path, ref) {
+      return invoke('git:fileAt', root, path, ref);
+    },
+    gitLog: function (root, limit) {
+      return invoke('git:log', root, limit == null ? null : limit);
+    },
+    gitChangesIn: function (root, hash) {
+      return invoke('git:changesIn', root, hash);
+    },
+    gitChangesSince: function (root, hash) {
+      return invoke('git:changesSince', root, hash);
+    },
+    gitInit: function (dir) {
+      return invoke('git:init', dir);
+    },
+    gitStage: function (root, paths) {
+      return invoke('git:stage', root, Array.isArray(paths) ? paths : []);
+    },
+    gitUnstage: function (root, paths) {
+      return invoke('git:unstage', root, Array.isArray(paths) ? paths : []);
+    },
+    gitDiscard: function (root, paths) {
+      return invoke('git:discard', root, Array.isArray(paths) ? paths : []);
+    },
+    gitCommit: function (root, message) {
+      return invoke('git:commit', root, message);
+    },
+    gitRestore: function (root, hash, message) {
+      return invoke('git:restore', root, hash, message);
+    },
+    gitRestoreInTheWay: function (root, hash) {
+      return invoke('git:restoreInTheWay', root, hash);
+    },
+    gitIdentity: function (root) {
+      return invoke('git:identity', root);
+    },
+    gitSetIdentity: function (root, name, email) {
+      return invoke('git:setIdentity', root, name, email);
+    },
+    gitBranches: function (root) {
+      return invoke('git:branches', root);
+    },
+    gitSwitch: function (root, name) {
+      return invoke('git:switch', root, name);
+    },
+    gitRemotes: function (root) {
+      return invoke('git:remotes', root);
+    },
+    gitAddRemote: function (root, name, url) {
+      return invoke('git:addRemote', root, name, url);
+    },
+    gitFetch: function (root) {
+      return invoke('git:fetch', root);
+    },
+    gitFetchQuiet: function (root) {
+      return invoke('git:fetchQuiet', root);
+    },
+    gitSync: function (root, message) {
+      return invoke('git:sync', root, message == null ? '' : message);
+    },
+    gitPublish: function (root, remote) {
+      return invoke('git:publish', root, remote);
+    },
+    gitTrustRepo: function (root) {
+      return invoke('git:trustRepo', root);
+    },
+    gitCombine: function (root, message) {
+      return invoke('git:combine', root, message == null ? '' : message);
+    },
+    gitFinishCombine: function (root) {
+      return invoke('git:finishCombine', root);
+    },
+    gitCancelCombine: function (root) {
+      return invoke('git:cancelCombine', root);
+    },
+    gitKeepSide: function (root, path, side) {
+      return invoke('git:keepSide', root, path, side);
+    },
+    gitRecheck: function () {
+      return invoke('git:recheck');
+    },
+
+    // ---- Orca 原生界面 ----
+    // 不带路径：工作树里 git 改动过的全部文件在 Orca 的 Diff 标签页打开；带绝对路径：只看这一个文件
+    openOrcaDiff: function (filePath) {
+      return invoke('orca:openDiff', typeof filePath === 'string' && filePath ? filePath : null);
+    },
+    // 切换 Orca 侧栏的 Source Control（需要 worker 接上宿主；接不上时返回 { ok: false }）
+    openOrcaSourceControl: function () {
+      return invoke('orca:openSourceControl');
+    },
+
     // SyncTeX 是 LaTeX 专有；Typst 没有对应数据。
     // 但 Typst 的"点 PDF 跳源码"由 tinymist 预览经 LSP 提供，不走这里。
     // 返回一个明确的错误，避免调用处拿到 "is not a function" 的模糊异常。
@@ -1847,6 +1973,7 @@
     'background:color-mix(in srgb,Highlight 18%,transparent)}',
     '.twdiff-path{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.twdiff-stat{flex:0 0 auto;white-space:nowrap}',
+    '.twdiff-fhead .twdiff-btn{padding:1px 8px;font-size:11px;font-weight:500}',
     '.tw-add{color:light-dark(#15803d,#4ade80);font-weight:600}',
     '.tw-del{color:light-dark(#b91c1c,#f87171);font-weight:600}',
     '.twdiff-pre{margin:0;max-height:46vh;overflow:auto;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}',
@@ -2443,7 +2570,49 @@
     return pre;
   }
 
-  function diffFileSection(f) {
+  // ---- 在 Orca 原生 Diff 标签页里看改动 ----
+  function canOpenOrcaDiff() {
+    return !!(window.texpileNative && typeof window.texpileNative.openOrcaDiff === 'function');
+  }
+
+  /** 不带路径：工作树里 git 改动过的全部文件；带绝对路径：只看这一个。失败（不是 git 仓库、宿主太旧）就提示一句 */
+  function openInOrcaDiff(filePath) {
+    if (!canOpenOrcaDiff()) return;
+    Promise.resolve()
+      .then(function () {
+        return window.texpileNative.openOrcaDiff(filePath || null);
+      })
+      .then(function (res) {
+        if (res && res.ok === false) throw new Error(res.error || tr('requestFailed'));
+      })
+      .catch(function (e) {
+        showToast(tr('orcaDiffFailed', { err: sessionErrorText(e) }), 7000);
+      });
+  }
+
+  /** 本轮 diff 里的文件路径相对会话目录（diff.cwd）；拼成宿主能校验的绝对路径，拼不出来就是 null */
+  function turnFileAbsPath(d, f) {
+    var cwd = d && typeof d.cwd === 'string' ? d.cwd : '';
+    var rel = f && typeof f.path === 'string' ? f.path : '';
+    if (!rel) return null;
+    if (/^([a-zA-Z]:[\\/]|[\\/])/.test(rel)) return rel; // 已经是绝对路径
+    if (!cwd) return null;
+    var sep = cwd.indexOf('\\') >= 0 ? '\\' : '/';
+    return cwd.replace(/[\\/]+$/, '') + sep + rel.replace(/^[\\/]+/, '').replace(/[\\/]/g, sep);
+  }
+
+  function orcaDiffButton(cls, title, filePath) {
+    var btn = pickEl('button', cls, tr('orcaDiffBtn'));
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.addEventListener('click', function () {
+      openInOrcaDiff(filePath);
+    });
+    return btn;
+  }
+
+  function diffFileSection(f, d) {
     var box = pickEl('div', 'twdiff-file');
     var head = pickEl('div', 'twdiff-fhead');
     var badge = pickEl('span', 'twdiff-status', statusLetter(f.status));
@@ -2457,6 +2626,8 @@
     head.appendChild(badge);
     head.appendChild(path);
     head.appendChild(stat);
+    var abs = canOpenOrcaDiff() ? turnFileAbsPath(d, f) : null;
+    if (abs) head.appendChild(orcaDiffButton('twdiff-btn', tr('orcaDiffFileTitle'), abs));
     box.appendChild(head);
     var lines = linesOfFile(f);
     if (lines.length) box.appendChild(diffPre(lines));
@@ -2482,8 +2653,11 @@
     close.setAttribute('aria-label', tr('closeBtn'));
     close.addEventListener('click', dismissTurnDiff);
     bar.appendChild(view);
+    // 本轮改动在 Orca 自己的 Diff 标签页里看（工作树里 git 改动过的全部文件）
+    if (canOpenOrcaDiff()) bar.appendChild(orcaDiffButton('twdiff-btn', tr('orcaDiffTitle'), null));
     bar.appendChild(revert);
     bar.appendChild(close);
+    bar.__twRevert = revert;
     document.body.appendChild(bar);
     diffBar = bar;
     return bar;
@@ -2522,9 +2696,11 @@
     var text = tr('turnDiffSummary', { files: d.files.length, added: added, removed: removed });
     bar.firstChild.textContent = text;
     bar.firstChild.title = text;
-    var btn = bar.children[2];
-    btn.disabled = reverting;
-    btn.textContent = tr('revertTurn');
+    var btn = bar.__twRevert;
+    if (btn) {
+      btn.disabled = reverting;
+      btn.textContent = tr('revertTurn');
+    }
     dockDiffBar();
   }
 
@@ -2542,7 +2718,7 @@
     var d = turnDiff;
     if (!d || reverting || !window.texpileSession) return;
     reverting = true;
-    var btn = diffBar && diffBar.children[2];
+    var btn = diffBar && diffBar.__twRevert;
     if (btn) btn.disabled = true;
     var sessionId = d.sessionId || currentChatId();
     Promise.resolve()
@@ -2603,6 +2779,7 @@
     panel.setAttribute('aria-label', tr('diffModalTitle'));
     var head = pickEl('div', 'twdiff-head');
     head.appendChild(pickEl('span', 'twdiff-title', tr('diffModalTitle')));
+    if (canOpenOrcaDiff()) head.appendChild(orcaDiffButton('twdiff-btn', tr('orcaDiffTitle'), null));
     var close = pickEl('button', 'twdiff-x', '✕');
     close.type = 'button';
     close.title = tr('closeBtn');
@@ -2626,7 +2803,7 @@
     overlay.__twBack = document.activeElement;
     diffModalRender = function (detail) {
       body.textContent = '';
-      for (var i = 0; i < detail.files.length; i++) body.appendChild(diffFileSection(detail.files[i]));
+      for (var i = 0; i < detail.files.length; i++) body.appendChild(diffFileSection(detail.files[i], detail));
     };
     diffModal = overlay;
     diffModalRender(d);

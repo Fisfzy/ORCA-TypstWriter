@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { Store, orcaBinDir, orcaDataHome } from '../host/state.js';
@@ -26,9 +26,8 @@ import { createLogger } from '../host/log.js';
 import { WorkspaceWatcher } from '../host/watch.js';
 import { hostBuild, hostStale } from '../host/host-build.js';
 import { openFolderDialog } from '../host/dialog.js';
-import { findOnPath, findTinymist, isProgram } from '../host/programs.js';
+import { cleanDirList, findExecutable, findTinymist, userToolDirs } from '../host/programs.js';
 import { TypstProjectCompiler } from '../host/typst-compile.js';
-import { TinymistInstaller } from '../host/tinymist.js';
 import * as wordexport from '../host/wordexport.js';
 
 import { browseList, browseMkdir } from './fs-browse.js';
@@ -55,38 +54,33 @@ function sanitizePdfName(raw) {
   return /\.pdf$/i.test(name) ? name : `${name}.pdf`;
 }
 
-/** Prepend candidate binary directories to process PATH without touching case-folded `Path`. */
-function augmentProcessPath(dirs) {
-  const existing = (process.env.PATH || process.env.Path || '').split(delimiter).filter(Boolean);
-  const seen = new Set(existing.map((d) => d.toLowerCase()));
-  const additions = [];
-  for (const dir of dirs) {
-    if (!dir || !existsSync(dir)) continue;
-    const norm = resolve(dir);
-    if (!seen.has(norm.toLowerCase())) {
-      seen.add(norm.toLowerCase());
-      additions.push(norm);
-    }
-  }
-  if (additions.length) {
-    process.env.PATH = [...additions, ...existing].join(delimiter);
-  }
-}
-
+/**
+ * 跑一次 `-V`（不行再试 `--version`）拿版本行；起不来就 null。
+ * 文件在、但不是这台机器能跑的可执行文件时，execFile 是**同步抛错**的（Windows 上 EFTYPE），
+ * 并不走 error 事件：不接住它，一次状态查询就会整个失败。
+ */
 function probeVersion(exe) {
   if (!exe) return Promise.resolve(null);
-  return new Promise((resolveFn) => {
-    execFile(exe, ['-V'], { encoding: 'utf8', timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
-      if (err) {
-        execFile(exe, ['--version'], { encoding: 'utf8', timeout: 8000, windowsHide: true }, (err2, out2, serr2) => {
-          if (err2) resolveFn(null);
-          else resolveFn((out2 || serr2 || '').trim().split(/\r?\n/)[0] || 'available');
+  const attempt = (args) =>
+    new Promise((resolveFn) => {
+      let settled = false;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        resolveFn(value);
+      };
+      let child;
+      try {
+        child = execFile(exe, args, { encoding: 'utf8', timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
+          done(err ? null : (stdout || stderr || '').trim().split(/\r?\n/)[0] || 'available');
         });
-      } else {
-        resolveFn((stdout || stderr || '').trim().split(/\r?\n/)[0] || 'available');
+      } catch {
+        done(null);
+        return;
       }
+      child.on('error', () => done(null));
     });
-  });
+  return attempt(['-V']).then((line) => line ?? attempt(['--version']));
 }
 
 function parseCookies(header) {
@@ -226,14 +220,10 @@ export class OrcaTypwriterHostServer {
     this.appDir = join(pluginRoot, 'app');
     this.shimFile = join(pluginRoot, 'src', 'browser', 'shim.js');
 
-    const fallbackBinDirs = [
-      ...extraBinDirs,
-      binDir,
-      join(pluginRoot, 'bin')
-    ];
-    augmentProcessPath(fallbackBinDirs);
-
     this.store = new Store(dataRoot);
+    // LSP / 终端找工具时同步读 store.state 里的 toolchainDirs：先把设置加载进来，
+    // 否则第一个 start/spawn 看到的是空状态。
+    void this.store.load().catch(() => {});
     this.logger = createLogger(dataRoot);
     this.clients = new Set();
     this.pingTimers = new Set();
@@ -256,9 +246,13 @@ export class OrcaTypwriterHostServer {
       }
     };
 
-    this.terminals = new Terminals(this.emit, binDir);
+    // 工具目录不再永久前置进 process.env.PATH：那样设置里删掉的目录会一直留在 PATH 里，
+    // 被删的工具照样找得到。每个用到工具的地方在启动进程前按当前设置现拼环境（programs.js）。
+    this.customBinDirs = [];
+    const toolDirs = () => this.#userToolDirs();
+    this.terminals = new Terminals(this.emit, binDir, { getExtraDirs: toolDirs });
     this.watcher = new WorkspaceWatcher(this.emit, this.logger);
-    this.lsp = new LspHost(binDir, this.emit, this.logger, join(dataRoot, 'lsp-children.json'));
+    this.lsp = new LspHost(binDir, this.emit, this.logger, join(dataRoot, 'lsp-children.json'), { getExtraDirs: toolDirs });
     // Legacy DSH ACP is retired in Orca: agents run through OrcaSessionManager. This inert stub only
     // fills the `acp` slot the upstream dispatch expects, and never spawns `dsh`.
     this.acp = {
@@ -273,17 +267,7 @@ export class OrcaTypwriterHostServer {
       close: () => {}
     };
     this.previewServer = new PreviewPageServer(this.logger);
-    this.compiler = new TypstProjectCompiler({ binDir, logger: this.logger, store: this.store });
-    this.installer = new TinymistInstaller({
-      binDir,
-      emit: this.emit,
-      logger: this.logger,
-      probe: async () => {
-        const hit = findTinymist(binDir, true);
-        return hit ? { available: true, source: hit.source, path: hit.command, version: await probeVersion(hit.command) } : { available: false };
-      },
-      forget: () => {}
-    });
+    this.compiler = new TypstProjectCompiler({ binDir, logger: this.logger, store: this.store, getExtraDirs: toolDirs });
 
     this.orcaSession = new OrcaSessionManager({ store: this.store, logger: this.logger, cli });
 
@@ -319,6 +303,12 @@ export class OrcaTypwriterHostServer {
       }
     });
 
+    // 安装器只此一份：面板的 installToolchain() 与工作台的 typst:tinymist:* 用同一个实例。
+    // 以前这里另建过一个，它的 probe 在没装时也返回一个对象（{ available: false }），
+    // install() 把它当成「已经装好」，第一行就返回成功——面板显示安装成功，其实什么都没下载。
+    this.installer = this.dispatch.tinymistInstaller;
+    this.dispatch.setOrcaToolchainBinDirSource?.(() => this.orcaToolchainBinDir);
+
     this.server = null;
     this.port = 0;
     this.starting = null;
@@ -352,14 +342,29 @@ export class OrcaTypwriterHostServer {
 
   setOrcaToolchainBinDir(dir) {
     const clean = String(dir || '').trim();
+    if (clean === this.orcaToolchainBinDir) return;
     this.orcaToolchainBinDir = clean;
-    if (clean) {
-      augmentProcessPath([clean]);
-    }
+    // 目录真变了才作废探测缓存：worker 每次设置变化都会调到这里，目录没变就不必重探
+    this.dispatch?.invalidateToolchainCache?.();
   }
 
   applyCustomBinDirs(dirs) {
-    augmentProcessPath(dirs);
+    const next = cleanDirList(dirs);
+    if (next.join('\n') === this.customBinDirs.join('\n')) return;
+    this.customBinDirs = next;
+    this.dispatch?.invalidateToolchainCache?.();
+  }
+
+  /** 用户配置的工具目录，优先级从高到低：Orca 设置的 toolchainBinDir、applyCustomBinDirs 给的、
+   *  工作台偏好设置里的 toolchainDirs。每次调用都现读，不缓存。 */
+  #userToolDirs() {
+    return userToolDirs({
+      toolchainBinDir: this.orcaToolchainBinDir,
+      toolchainDirs: [
+        ...this.customBinDirs,
+        ...(Array.isArray(this.store.state?.settings?.toolchainDirs) ? this.store.state.settings.toolchainDirs : [])
+      ]
+    });
   }
 
   #allowedRoots() {
@@ -836,10 +841,10 @@ export class OrcaTypwriterHostServer {
   }
 
   async probeToolchain() {
-    const tm = findTinymist(this.binDir);
-    const typstName = process.platform === 'win32' ? 'typst.exe' : 'typst';
-    const managedTypst = join(this.binDir, typstName);
-    const typstPath = isProgram(managedTypst) ? managedTypst : findOnPath(typstName);
+    // 与 LSP / 终端 / 编译同一套解析：用户配置的目录 → 托管 binDir → 随包 bin/ → PATH
+    const extraDirs = await this.dispatch.getExtraBinDirs();
+    const tm = findTinymist(this.binDir, false, extraDirs);
+    const typstPath = findExecutable('typst', { binDir: this.binDir, extraDirs });
     const [tmVersion, typstVersion] = await Promise.all([
       probeVersion(tm?.command || null),
       probeVersion(typstPath)
@@ -914,7 +919,7 @@ export class OrcaTypwriterHostServer {
   }
 
   async doctorWordExport() {
-    return wordexport.doctor();
+    return wordexport.doctor({ binDir: this.binDir, extraDirs: await this.dispatch.getExtraBinDirs() });
   }
 
   async deployWordSkillToOrca() {

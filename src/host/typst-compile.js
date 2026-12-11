@@ -12,7 +12,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
-import { findTinymist, toolEnv } from './programs.js';
+import { buildToolEnv, extraDirsOf, findTinymist, userToolDirs } from './programs.js';
 
 /** 一次编译最长等多久（大论文 + 冷启动 + 杀毒软件首扫）；超时按失败处理 */
 const TIMEOUT_MS = 180_000;
@@ -27,10 +27,16 @@ function detailOf(output) {
 }
 
 export class TypstProjectCompiler {
-  constructor({ binDir, logger, store }) {
+  /**
+   * @param getExtraDirs 可选：() => string[] 用户配置的工具目录。不给时读 store 设置里的 toolchainDirs
+   *                     （MCP 服务器就这么用）；宿主会连 Orca 设置里的 toolchainBinDir 一起给进来。
+   */
+  constructor({ binDir, logger, store, getExtraDirs }) {
     this.binDir = binDir;
     this.logger = logger;
     this.store = store;
+    this.getExtraDirs =
+      typeof getExtraDirs === 'function' ? getExtraDirs : () => userToolDirs({ toolchainDirs: store?.state?.settings?.toolchainDirs });
     /** root -> 最近一次出片的 promise（同一目录排队，各拿各的结果） */
     this.jobs = new Map();
   }
@@ -93,8 +99,10 @@ export class TypstProjectCompiler {
   }
 
   #exec(root, main, out) {
-    const command = findTinymist(this.binDir)?.command ?? 'tinymist';
-    const env = toolEnv(this.binDir);
+    // 工具目录每次出片现解析：用户刚改了设置，下一次 Ctrl+S 就按新目录找 tinymist
+    const extraDirs = extraDirsOf(this.getExtraDirs);
+    const command = findTinymist(this.binDir, false, extraDirs)?.command ?? 'tinymist';
+    const env = buildToolEnv({ binDir: this.binDir, extraDirs });
     return new Promise((resolve) => {
       let output = '';
       let spawned = false;

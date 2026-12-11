@@ -4,9 +4,14 @@
 //   - TopMost OS native dialogs via ../host/dialog.js with localized titles
 //   - Orca-native agent ecosystem (skills, plugins, models, MCP, permissions, opt-in L2Word skill)
 //   - Legacy DSH ACP is disabled: acp:* and agent:run never reach the upstream handlers that spawn `dsh`
+//   - git:* runs the sandboxed engine in ./orca-git.js (replacing the upstream "not a repo" stubs), and
+//     orca:openDiff / orca:openSourceControl hand changes over to Orca's own diff tab and sidebar
+import { dirname } from 'node:path';
 import { openFileDialog, openFolderDialog, saveFileDialog, messageBoxDialog } from '../host/dialog.js';
 import { assertInsideRoots, createScopedFsOps } from '../host/fsops.js';
 import { createDispatch } from '../host/rpc.js';
+import { runOrcaJson } from './orca-cli.js';
+import { GIT_CHANNELS, createOrcaGit, openOrcaDiff } from './orca-git.js';
 import { normalizeOrcaLocale, workerStrings } from './locale.js';
 
 export function createOrcaDispatch({
@@ -27,7 +32,9 @@ export function createOrcaDispatch({
   getLocale = () => 'en',
   getOrcaTypography = () => null,
   getOrcaToolchainBinDir = () => '',
-  onToolchainDirChange = null
+  onToolchainDirChange = null,
+  onOpenSourceControl = null,
+  cli = null
 }) {
   const str = () => workerStrings(getLocale());
 
@@ -111,7 +118,7 @@ export function createOrcaDispatch({
 
   // ---- Settings / Bootstrap with Orca UI locale default ----
   base.handlers['settings:get'] = () => effectiveSettings();
-  base.handlers['settings:set'] = (partial) => {
+  base.handlers['settings:set'] = async (partial) => {
     if (partial && typeof partial === 'object') {
       const next = { ...partial };
       if (typeof partial.uiLocale === 'string') {
@@ -120,13 +127,24 @@ export function createOrcaDispatch({
       if (typeof partial.sourceLineWrap === 'boolean') {
         next.sourceLineWrapOverride = true;
       }
+      const saved = await store.setSettings(next);
       if (Array.isArray(partial.toolchainDirs)) {
+        base.invalidateToolchainCache?.();
         const firstDir = partial.toolchainDirs.find((d) => typeof d === 'string' && d.trim())?.trim() || '';
         Promise.resolve(onToolchainDirChange?.(firstDir)).catch(() => {});
       }
-      return store.setSettings(next);
+      return saved;
     }
     return store.setSettings(partial);
+  };
+  base.handlers['settings:replace'] = async (full) => {
+    await store.save({ settings: full || {} });
+    base.invalidateToolchainCache?.();
+    if (full && typeof full === 'object' && Array.isArray(full.toolchainDirs)) {
+      const firstDir = full.toolchainDirs.find((d) => typeof d === 'string' && d.trim())?.trim() || '';
+      Promise.resolve(onToolchainDirChange?.(firstDir)).catch(() => {});
+    }
+    return undefined;
   };
   base.handlers['window:bootstrap'] = async () => {
     const active = await store.getActiveRoot();
@@ -228,6 +246,48 @@ export function createOrcaDispatch({
     ok: true,
     deployed: orcaEnv.wordSkillDeployed()
   });
+
+  // ---- Git: the sandboxed engine replaces the upstream stubs ----
+  // Every root and file argument is confined to allowedRoots() inside the engine (EACCES otherwise).
+  const git = createOrcaGit({ allowedRoots });
+  for (const [channel, method] of Object.entries(GIT_CHANNELS)) {
+    base.handlers[channel] = (...args) => git[method](...args);
+  }
+  base.git = git;
+
+  // ---- Orca's native diff tab & Source Control sidebar ----
+  const orcaCli =
+    cli && typeof cli.runOrcaJson === 'function'
+      ? cli
+      : orcaSession?.cli && typeof orcaSession.cli.runOrcaJson === 'function'
+        ? orcaSession.cli
+        : { runOrcaJson };
+
+  // One file's diff (absolute path inside an allowed root) or, without a path, every git-changed file.
+  base.handlers['orca:openDiff'] = async (filePath) => {
+    const roots = allowedRoots();
+    const target = typeof filePath === 'string' && filePath.trim() ? await assertInsideRoots(filePath, roots) : null;
+    const active = await store.getActiveRoot();
+    let root = active ? await assertInsideRoots(active, roots).catch(() => null) : null;
+    if (!root && target) root = dirname(target);
+    if (!root) return { ok: false, error: 'Open a paper folder first' };
+    return openOrcaDiff({ root, filePath: target, cli: orcaCli });
+  };
+
+  // Only the worker can reach Orca's window; it installs the callback (worker.ts) once it has the host.
+  let openSourceControlHandler = typeof onOpenSourceControl === 'function' ? onOpenSourceControl : null;
+  base.setOpenSourceControl = (fn) => {
+    openSourceControlHandler = typeof fn === 'function' ? fn : null;
+  };
+  base.handlers['orca:openSourceControl'] = async () => {
+    if (!openSourceControlHandler) return { ok: false, error: 'unavailable' };
+    try {
+      const res = await openSourceControlHandler();
+      return res && typeof res === 'object' ? res : { ok: true };
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) };
+    }
+  };
 
   return base;
 }

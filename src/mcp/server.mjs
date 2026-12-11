@@ -9,50 +9,77 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { Store, orcaBinDir, orcaDataHome } from '../host/state.js';
 import { TypstProjectCompiler } from '../host/typst-compile.js';
-import { findOnPath, findTinymist, isProgram, toolEnv } from '../host/programs.js';
+import { buildToolEnv, findExecutable, findTinymist, userToolDirs } from '../host/programs.js';
 import * as wordexport from '../host/wordexport.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = process.env.TYPWRITER_PLUGIN_ROOT || resolve(HERE, '..', '..');
 const BIN_DIR = orcaBinDir();
 
-// Include managed & bundled binary dirs read-only in PATH so local toolchains are found
-const extraDirs = [
-  BIN_DIR,
-  join(PLUGIN_ROOT, 'bin')
-].filter((d) => existsSync(d));
-if (extraDirs.length) {
-  process.env.PATH = [...extraDirs, process.env.PATH || process.env.Path || ''].filter(Boolean).join(delimiter);
-}
-
 const store = new Store(orcaDataHome());
+// 编译器不传 getExtraDirs 时读的就是 store 设置里的 toolchainDirs，与下面 extraDirs() 同一个来源
 const compiler = new TypstProjectCompiler({ binDir: BIN_DIR, logger: null, store });
 
-function findTypstExe() {
-  const name = process.platform === 'win32' ? 'typst.exe' : 'typst';
-  const managed = join(BIN_DIR, name);
-  if (isProgram(managed)) return managed;
-  return findOnPath(name) || findTinymist(BIN_DIR)?.command || null;
+/** serverInfo.version 取 package.json 的（与 orca-plugin.json 同步更新），不再写死一个很快过期的数字 */
+async function readServerVersion() {
+  for (const file of ['package.json', 'orca-plugin.json']) {
+    try {
+      const version = JSON.parse(await readFile(join(PLUGIN_ROOT, file), 'utf8')).version;
+      if (typeof version === 'string' && version.trim()) return version.trim();
+    } catch {
+      /* 换下一个文件 */
+    }
+  }
+  return '0.0.0';
 }
 
+const SERVER_VERSION = await readServerVersion();
+
+/** 用户配置的工具目录（工作台偏好设置里的 toolchainDirs）。每次调用都重读 state.json：
+ *  这个进程和宿主各读各的，不能把启动时看到的目录一直用到退出。 */
+async function extraDirs() {
+  const settings = await store.getSettings().catch(() => ({}));
+  return userToolDirs({ toolchainDirs: settings?.toolchainDirs });
+}
+
+/** typst CLI，按「用户配置的目录 → 托管 → 随包 → PATH」找；都没有时退回 tinymist（它也能 compile） */
+function findTypstExe(dirs) {
+  return findExecutable('typst', { binDir: BIN_DIR, extraDirs: dirs }) ?? findTinymist(BIN_DIR, false, dirs)?.command ?? null;
+}
+
+/** 子进程环境：工具目录前置到 PATH。不改本进程的 process.env.PATH——那是一次性的，设置变了就跟不上 */
+function toolEnvFor(dirs) {
+  return buildToolEnv({ binDir: BIN_DIR, extraDirs: dirs });
+}
+
+/** `-V`（不行再试 `--version`）的第一行；起不来返回 null。
+ *  文件不是这台机器能跑的可执行文件时 execFile 会同步抛错（Windows 上 EFTYPE），不走 error 事件。 */
 function runVersion(exe) {
-  return new Promise((resolveFn) => {
-    execFile(exe, ['-V'], { encoding: 'utf8', timeout: 10000, windowsHide: true }, (err, stdout, stderr) => {
-      if (err) {
-        execFile(exe, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true }, (err2, out2, serr2) => {
-          if (err2) resolveFn(null);
-          else resolveFn((out2 || serr2 || '').trim().split(/\r?\n/)[0] || 'available');
+  const attempt = (args) =>
+    new Promise((resolveFn) => {
+      let settled = false;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        resolveFn(value);
+      };
+      let child;
+      try {
+        child = execFile(exe, args, { encoding: 'utf8', timeout: 10000, windowsHide: true }, (err, stdout, stderr) => {
+          done(err ? null : (stdout || stderr || '').trim().split(/\r?\n/)[0] || 'available');
         });
-      } else {
-        resolveFn((stdout || stderr || '').trim().split(/\r?\n/)[0] || 'available');
+      } catch {
+        done(null);
+        return;
       }
+      child.on('error', () => done(null));
     });
-  });
+  return attempt(['-V']).then((line) => line ?? attempt(['--version']));
 }
 
 async function listTypFiles(root, max = 100) {
@@ -83,11 +110,11 @@ async function resolveProjectRoot(inputRoot) {
   return process.cwd();
 }
 
-function runTypstCompile(exe, args, cwd) {
+function runTypstCompile(exe, args, cwd, env) {
   return new Promise((resolveFn) => {
     const t0 = Date.now();
     let out = '';
-    const child = spawn(exe, args, { cwd, env: toolEnv(BIN_DIR), windowsHide: true });
+    const child = spawn(exe, args, { cwd, env, windowsHide: true });
     const timer = setTimeout(() => {
       child.kill();
       resolveFn({ ok: false, code: -1, output: out + '\n[timeout after 120s]', ms: Date.now() - t0 });
@@ -219,8 +246,9 @@ const TOOLS = [
 async function handleToolCall(name, args = {}) {
   if (name === 'typwriter_status') {
     const root = await resolveProjectRoot(args.project_root);
-    const tm = findTinymist(BIN_DIR);
-    const typstExe = findTypstExe();
+    const dirs = await extraDirs();
+    const tm = findTinymist(BIN_DIR, false, dirs);
+    const typstExe = findTypstExe(dirs);
     const [tmVer, typstVer, typFiles] = await Promise.all([
       tm?.command ? runVersion(tm.command) : null,
       typstExe ? runVersion(typstExe) : null,
@@ -231,8 +259,11 @@ async function handleToolCall(name, args = {}) {
       inspected_root: root,
       typ_files: typFiles,
       toolchain: {
-        tinymist: { available: Boolean(tm?.command), path: tm?.command || null, version: tmVer },
-        typst: { available: Boolean(typstExe), path: typstExe || null, version: typstVer }
+        // source: 'managed' 托管目录 / 'user' 用户配置的目录 / 'path' 系统 PATH
+        tinymist: { available: Boolean(tm?.command), path: tm?.command || null, source: tm?.source || null, version: tmVer },
+        typst: { available: Boolean(typstExe), path: typstExe || null, version: typstVer },
+        // 找上面两个可执行文件时用到的用户配置目录（优先级高于托管目录与 PATH）
+        toolchain_dirs: dirs
       },
       data_home: orcaDataHome()
     };
@@ -263,7 +294,8 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'typwriter_export') {
     const root = await resolveProjectRoot(args.project_root);
-    const exe = findTypstExe();
+    const dirs = await extraDirs();
+    const exe = findTypstExe(dirs);
     if (!exe) throw new Error('Neither typst nor tinymist executable found');
     const format = ['pdf', 'png', 'svg'].includes(args.format) ? args.format : 'pdf';
     const entry = isAbsolute(args.entry_file) ? args.entry_file : join(root, args.entry_file);
@@ -273,7 +305,7 @@ async function handleToolCall(name, args = {}) {
     const outPath = args.output_path ? (isAbsolute(args.output_path) ? args.output_path : join(root, args.output_path)) : defaultOut;
     await mkdir(dirname(outPath), { recursive: true });
     const compileArgs = ['compile', '--root', root, '--format', format, entry, outPath];
-    const res = await runTypstCompile(exe, compileArgs, root);
+    const res = await runTypstCompile(exe, compileArgs, root, toolEnvFor(dirs));
     return { ...res, output_path: outPath, format };
   }
 
@@ -285,7 +317,8 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'typwriter_word_doctor') {
-    return wordexport.doctor();
+    // blocked / checks / blockers 由宿主从体检报告里算：doctor.py --json 缺件时也退出 0，退出码说明不了问题
+    return wordexport.doctor({ binDir: BIN_DIR, extraDirs: await extraDirs() });
   }
 
   if (name === 'typwriter_word_guide') {
@@ -326,7 +359,7 @@ async function handleRequest(msg) {
       return reply({
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'typwriter', version: '1.7.8' }
+        serverInfo: { name: 'typwriter', version: SERVER_VERSION }
       });
     }
     if (method === 'notifications/initialized' || method === 'ping') {

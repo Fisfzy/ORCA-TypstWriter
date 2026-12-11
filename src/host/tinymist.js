@@ -239,11 +239,18 @@ async function findBinary(dir, name) {
 	return null;
 }
 
-/** 跑一次 --version 拿到版本号；跑不起来 = 这份二进制在这个平台上不能用 */
+/** 跑一次 --version 拿到版本号；跑不起来 = 这份二进制在这个平台上不能用。
+ *  文件不是可执行的格式时 spawn 会同步抛错（Windows 上 EFTYPE），这里一并算作跑不起来。 */
 function probeVersion(exe) {
 	return new Promise((resolve) => {
 		let out = '';
-		const child = spawn(exe, ['--version'], { windowsHide: true });
+		let child;
+		try {
+			child = spawn(exe, ['--version'], { windowsHide: true });
+		} catch {
+			resolve({ ok: false, out: '' });
+			return;
+		}
 		const timer = setTimeout(() => child.kill(), 15000);
 		child.stdout?.on('data', (c) => (out += c));
 		child.stderr?.on('data', (c) => (out += c));
@@ -271,16 +278,24 @@ const CANCELLED = Symbol('cancelled');
 /**
  * 一次安装 = 一份 pin 住的 tinymist（+ typst CLI）。
  *
- * status() 读的是宿主缓存的探测结果（rpc.js 的 tinymistInfo），安装成功后由调用方
- * forget() 掉缓存再重新探测，避免「装好了但界面还显示未安装」。
+ * probe / forget 由宿主注入（rpc.js），约定如下：
+ *   probe() → 托管目录里**没有**可用的 tinymist 时返回 null；有则返回
+ *             { command, version, typstVersion, source }。install() 用它判断要不要下载，
+ *             所以「没装」必须是 null：以前宿主另建过一个安装器，probe 在没装时返回
+ *             { available: false }——对象恒为真，install() 第一行就直接返回成功，什么也不下载。
+ *   forget() → 丢掉宿主缓存的探测结果（版本探测 + 工具探测），下次 probe() 重新读盘、重新跑 --version。
+ *
+ * beforeRemove 可选：删/覆盖托管二进制之前调用。Windows 上正在运行的 exe 删不掉也覆盖不了，
+ * 宿主用它先收掉从这个目录启动的 tinymist lsp。
  */
 export class TinymistInstaller {
-	constructor({ binDir, emit, logger, probe, forget }) {
+	constructor({ binDir, emit, logger, probe, forget, beforeRemove }) {
 		this.binDir = binDir;
 		this.emit = emit || (() => {});
 		this.logger = logger;
 		this.probe = probe;
 		this.forget = forget;
+		this.beforeRemove = beforeRemove;
 		this.running = null;
 		this.abort = null;
 		this.step = null;
@@ -292,11 +307,12 @@ export class TinymistInstaller {
 	}
 
 	async status() {
+		// installed 只反映「托管目录里那份能跑」：probe 在没装或装坏了时都返回 null
 		const info = (await this.probe?.()) ?? null;
 		return {
 			pinned: TINYMIST_VERSION,
 			supported: this.supported,
-			installed: info ? { command: info.command, version: info.version, typstVersion: info.typstVersion } : null,
+			installed: info?.command ? { command: info.command, version: info.version, typstVersion: info.typstVersion } : null,
 			step: this.step
 		};
 	}
@@ -313,9 +329,12 @@ export class TinymistInstaller {
 	}
 
 	async install() {
-		// 已经在位就直接成功：UI 只在缺失时露按钮，但重进面板可能重复点
+		// 已经在位就直接成功：UI 只在缺失时露按钮，但重进面板可能重复点。
+		// 只认带 command 的结果——probe 返回别的对象（哪怕是 { available: false }）都不算装好。
 		const now = await this.probe?.();
-		if (now) return { ok: true, command: now.command, version: now.version, typstVersion: now.typstVersion };
+		if (now?.command) {
+			return { ok: true, command: now.command, version: now.version, typstVersion: now.typstVersion };
+		}
 		if (this.running) return this.running;
 
 		const target = targetFor();
@@ -370,7 +389,7 @@ export class TinymistInstaller {
 
 			this.forget?.();
 			const info = await this.probe?.();
-			if (!info) {
+			if (!info?.command) {
 				return this.#finish({
 					ok: false,
 					reason: 'broken',
@@ -444,6 +463,8 @@ export class TinymistInstaller {
 		}
 
 		const dest = join(this.binDir, exeName);
+		// 覆盖之前先让宿主收掉可能正在运行的那一份：Windows 上运行中的 exe 覆盖不了
+		if (!quiet) await this.beforeRemove?.();
 		await copyFile(found, dest);
 		if (process.platform !== 'win32') await chmod(dest, 0o755);
 
@@ -453,17 +474,23 @@ export class TinymistInstaller {
 	}
 
 	async remove() {
-		const names = ['tinymist.exe', 'tinymist', 'typst.exe', 'typst'];
-		let removed = 0;
-		for (const n of names) {
-			await rm(join(this.binDir, n), { force: true }).then(
-				() => removed++,
-				() => {}
-			);
+		// Windows 上运行中的 exe 删不掉：先让宿主收掉从这个目录启动的 tinymist lsp
+		await this.beforeRemove?.();
+		const left = [];
+		for (const n of ['tinymist.exe', 'tinymist', 'typst.exe', 'typst']) {
+			const target = join(this.binDir, n);
+			await rm(target, { force: true }).catch(() => {});
+			// rm 的错误上面吞掉了（没装是正常的）：删完再看一眼磁盘，还留着就是被占用
+			if (await stat(target).then(() => true, () => false)) left.push(n);
 		}
 		this.forget?.();
-		const info = await this.probe?.();
-		if (info) return { ok: false, reason: 'disk', detail: '还有别的 tinymist 在 PATH 上，移除插件自带的之后依然可用。' };
+		if (left.length) {
+			return {
+				ok: false,
+				reason: 'disk',
+				detail: `未能删除 ${left.join('、')}：文件正在被使用，请关闭预览和终端后重试。`
+			};
+		}
 		return { ok: true };
 	}
 }

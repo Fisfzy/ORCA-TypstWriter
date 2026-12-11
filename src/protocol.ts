@@ -14,6 +14,8 @@ export type OrcaWorkspaceInfo = {
   name: string
   path: string
   kind: string
+  /** The worktree's branch as Orca lists it; `null` for a folder workspace or a detached worktree. */
+  branch?: string | null
 }
 
 /** The model the active Orca agent session runs on; `null` while nothing is selected. */
@@ -32,6 +34,8 @@ export type TypwriterStatus = {
   activeRoot: string | null
   orcaWorkspacePath: string | null
   orcaWorkspaceName: string | null
+  /** Branch of the focused Orca workspace (worktree); optional, a worker that predates it never sends it. */
+  orcaWorkspaceBranch?: string | null
   mainFile: string | null
   typFiles: string[]
   compiling: boolean
@@ -106,6 +110,14 @@ export type DeploySkillResult = {
   status?: TypwriterStatus
 }
 
+/** Outcome of handing something over to Orca's own UI (its diff tab, its Source Control sidebar). */
+export type OrcaActionResult = {
+  ok: boolean
+  error?: string
+  /** Host error code when Orca refused (`capability_denied`, `unavailable`, ...). */
+  code?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'typwriter.status': { input?: { locale?: string; theme?: 'light' | 'dark' }; output: TypwriterStatus }
@@ -122,6 +134,10 @@ declare module 'orca' {
     'typwriter.deployWordSkill': { output: DeploySkillResult }
     'typwriter.removeWordSkill': { output: DeploySkillResult }
     'typwriter.selectAgent': { input: { provider: string; model?: string | null }; output: TypwriterStatus }
+    /** Opens git changes in Orca's native diff tab: one file (absolute, or relative to the bound folder) or all of them. */
+    'typwriter.openOrcaDiff': { input?: { file?: string }; output: OrcaActionResult }
+    /** Toggles Orca's Source Control sidebar (`commands.run`), when this Orca lets the plugin do so. */
+    'typwriter.openSourceControl': { output: OrcaActionResult }
   }
   interface PluginPanelEvents {
     'typwriter.state': TypwriterStatus

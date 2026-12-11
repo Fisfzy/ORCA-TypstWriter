@@ -2,9 +2,10 @@
 // 通道名与 electron/preload.ts 里的 ipcRenderer.invoke 通道一一对应，
 // 所以 shim 可以直接把 fn 名字透传过来。
 import { execFile, spawn } from 'node:child_process';
-import { constants, existsSync, realpathSync } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import * as fsops from './fsops.js';
 import * as agentlist from './agentlist.js';
 import * as mcplist from './mcplist.js';
@@ -16,7 +17,7 @@ import { TypstProjectCompiler } from './typst-compile.js';
 import { saveFileDialog } from './dialog.js';
 import { dshHome } from './state.js';
 import { preparedPreviewHtml } from './previewPage.js';
-import { findTinymist } from './programs.js';
+import { cleanDirList, findExecutable, findTinymist, resolveToolDirs, userToolDirs } from './programs.js';
 
 /** 需要"真实现"的通道→实现表；其余走桩 */
 let originHint = '';
@@ -25,7 +26,7 @@ export function setOriginHint(h) {
 	originHint = String(h ?? '');
 }
 
-export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, clearPendingLsp, previewServer, pickDirectory, logger, watcher, emit }) {
+export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, clearPendingLsp, previewServer, pickDirectory, logger, watcher, emit, getOrcaToolchainBinDir }) {
   // 选择器列出的是论文助手实际会看到的家目录：与 index.js 里 ACP 的 env() 同一规则
   const agentHome = async () => {
     const s = await store.getSettings();
@@ -33,18 +34,65 @@ export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, cle
     return dshHome();
   };
 
+  // ---- 工具目录（动态）----
+  // Orca 那一层（orca-rpc.js）包着本函数，调用时不透传 getOrcaToolchainBinDir；
+  // 宿主拿到 dispatch 之后用 setOrcaToolchainBinDirSource() 把它接上。
+  let orcaToolchainBinDir = () => (typeof getOrcaToolchainBinDir === 'function' ? getOrcaToolchainBinDir() : '');
+  const orcaBinDir = () => {
+    try {
+      const dir = orcaToolchainBinDir();
+      return typeof dir === 'string' ? dir.trim() : '';
+    } catch {
+      return '';
+    }
+  };
+
+  /** 用户配置的工具目录，优先级从高到低：Orca 设置的 toolchainBinDir，然后工作台偏好设置的 toolchainDirs。
+   *  同步版读的是 store 内存里的设置；每次调用都现算，设置里删掉的目录立刻不再参与。 */
+  function extraBinDirs() {
+    return userToolDirs({ toolchainBinDir: orcaBinDir(), toolchainDirs: store.state?.settings?.toolchainDirs });
+  }
+
+  /** 同上，但先把设置从磁盘重读一遍（宿主进程之间共享同一份 state.json）。异步调用方用这个。 */
+  async function getExtraBinDirs() {
+    try {
+      await store.getSettings();
+    } catch {
+      /* 设置读不出来：就按内存里的算 */
+    }
+    return extraBinDirs();
+  }
+
+  const toolchainKey = () => JSON.stringify(extraBinDirs());
+
+  /** 工具目录变了，或者自带二进制被装/删了：丢掉所有缓存下来的探测结果
+   *  （工具探测 probeTools + tinymist 版本探测），并让 LSP 下次 start 不再复用在跑的进程。 */
+  function invalidateToolchainCache() {
+    probeCache = { key: '', at: 0, value: null };
+    tinymistProbes.clear();
+    lsp?.invalidate?.();
+  }
+
   // 保存 .typ 之后把磁盘上的 PDF 重新生成：只在显式保存（保存命令 / Ctrl+S）时由前端调用，
   // 自动保存只写源码。实时预览只在内存里，磁盘上的 PDF 不会自己更新。
-  const typstCompiler = new TypstProjectCompiler({ binDir, logger, store });
+  const typstCompiler = new TypstProjectCompiler({ binDir, logger, store, getExtraDirs: extraBinDirs });
 
-  // 自带 tinymist 的安装器：插件包不再随附 bin/，所以「安装」必须真的能装（issue #22）
+  // 自带 tinymist 的安装器：插件包不再随附 bin/，所以「安装」必须真的能装（issue #22）。
+  // 整个宿主只有这一个实例：typst:tinymist:install 与宿主的 installToolchain() 共用，
+  // 以前宿主另建过一个，它的 probe 在没装时返回 { available: false }——对象恒为真，
+  // install() 第一行就返回成功，于是从不下载。
   const tinymistProbes = new Map();
   const tinymist = new TinymistInstaller({
     binDir,
     emit,
     logger,
+    // 只看托管目录：没装、或装了却跑不起来 → null，install() 才会真的去下载
     probe: () => tinymistInfo(findTinymist(binDir, true), tinymistProbes),
-    forget: () => tinymistProbes.clear()
+    forget: invalidateToolchainCache,
+    // 删/覆盖托管二进制之前，先收掉从这个目录启动的 lsp（Windows 上运行中的 exe 删不掉也覆盖不了）
+    beforeRemove: () => {
+      lsp?.stopIfRunningFrom?.(binDir);
+    }
   });
 
   // ---- 润色（Refine）：起一个临时 ACP 会话，收完文本就关掉 ----
@@ -90,8 +138,18 @@ export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, cle
   const handlers = {
     // ---- 设置 / 启动 ----
     'settings:get': () => store.getSettings(),
-    'settings:set': (partial) => store.setSettings(partial),
-    'settings:replace': (full) => store.save({ settings: full || {} }).then(() => undefined),
+    'settings:set': async (partial) => {
+      const saved = await store.setSettings(partial);
+      if (partial && typeof partial === 'object' && Array.isArray(partial.toolchainDirs)) {
+        invalidateToolchainCache();
+      }
+      return saved;
+    },
+    'settings:replace': async (full) => {
+      await store.save({ settings: full || {} });
+      invalidateToolchainCache();
+      return undefined;
+    },
     'window:bootstrap': async () => ({
       open: (await store.getActiveRoot()) ? { kind: 'folder', path: await store.getActiveRoot() } : null,
       settings: await store.getSettings()
@@ -206,7 +264,8 @@ export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, cle
     // 形状必须与 Texpile 的 TinymistInfo 完全一致：{command, version, typstVersion, source}。
     // 少 version 时 Preferences 会把内置 tinymist 判成「无法运行」，typstVersion/source
     // 缺了则详情行显示 "null (Typst undefined, ...)"——这也是"连不上 tinymist"观感的一部分。
-    'typst:resolve': () => tinymistInfo(findTinymist(binDir), tinymistProbes),
+    // 按当时的工具目录设置现解析：用户配置的目录 → 托管 → 随包 → PATH。
+    'typst:resolve': async () => tinymistInfo(findTinymist(binDir, false, await getExtraBinDirs()), tinymistProbes),
     // 形状见 app.d.ts 的 ManagedTinymistStatus：{pinned, supported, installed, step}
     'typst:tinymist:status': () => tinymist.status(),
     // 插件包不带 bin/（见 tinymist.js 的头注），这里是真的下载安装：进度走 SSE
@@ -217,13 +276,14 @@ export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, cle
       tinymist.cancel();
       return null;
     },
-    'typst:packageFiles': () => null,
+    // 只读：把缓存里一个 Typst 包的源码/清单交给渲染端，供「公式跳回源码」解析包里的定义
+    'typst:packageFiles': async (spec) => typstPackageFiles(spec),
 
     // ---- 工具链探测（Preferences › Toolchain 的数据源） ----
     // 返回类型必须对齐 Texpile：probeToolchain → ToolProbe[]，distros → ToolDistro[]，
     // dirForms → 单个对象。以前这些通道返回 null，toolchainProbe.run() 会把 probes 置成
     // null，Preferences 一渲染就 TypeError——观感上就是"工具链/ tinymist 连不上"。
-    'toolchain:probe': (opts) => probeTools(binDir, !!(opts && opts.refresh)),
+    'toolchain:probe': async (opts) => probeTools({ binDir, extraDirs: await getExtraBinDirs() }, !!(opts && opts.refresh)),
     'toolchain:distros': () => [],
     'toolchain:dirForms': (entry) => dirForms(entry),
 
@@ -351,7 +411,7 @@ export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, cle
     'agent:mcpTest': async (server) => mcplist.mcpTest(server || {}),
     'agent:zoteroToken': async () => ({ ok: true, token: await mcplist.zoteroMcpToken() }),
     // Word 导出（L2Word 流水线）：环境体检 + skill 部署（AGENT 对话按 skill 驱动五阶段）
-    'wordExport:doctor': async () => wordexport.doctor(),
+    'wordExport:doctor': async () => wordexport.doctor({ binDir, extraDirs: await getExtraBinDirs() }),
     'wordExport:deploySkill': async () => wordexport.deploySkill(dshHome),
     'wordExport:skillDeployed': async () => ({ ok: true, deployed: wordexport.skillDeployed(dshHome) }),
     // AGENT 会话权限预设（面板下拉；写 profile patch 的 defaultPreset，新对话生效）
@@ -391,25 +451,56 @@ export function createDispatch({ store, terminals, lsp, acp, appDir, binDir, cle
       console.log(`[rpc] ${fn} ${JSON.stringify(args || []).slice(0, 140)}`);
     }
     const h = handlers[fn];
-    if (h) return await h(...args);
-    if (SILENT.has(fn)) return null;
-    throw new Error(`typwriter: 未实现的通道 ${fn}`);
+    if (!h) {
+      if (SILENT.has(fn)) return null;
+      throw new Error(`typwriter: 未实现的通道 ${fn}`);
+    }
+    // 保存设置时工具目录真变了才作废缓存。放在 call() 里而不是 settings:set 的处理函数里：
+    // 宿主层（orca-rpc.js）会整个替换那个处理函数，这里是所有通道的必经之路。
+    let dirsBefore = null;
+    if (fn === 'settings:set' || fn === 'settings:replace') {
+      // 先把设置读进来，否则「之前」看到的可能是一个还没加载的空状态
+      try {
+        await store.getSettings();
+      } catch {
+        /* 读不到就按现状比较 */
+      }
+      dirsBefore = toolchainKey();
+    }
+    const value = await h(...args);
+    if (dirsBefore !== null && toolchainKey() !== dirsBefore) invalidateToolchainCache();
+    return value;
   }
 
-  return { call, handlers, SILENT };
+  return {
+    call,
+    handlers,
+    SILENT,
+    /** 宿主与 typst:tinymist:* 共用的那一个安装器（见上） */
+    tinymistInstaller: tinymist,
+    invalidateToolchainCache,
+    getExtraBinDirs,
+    /** 接上 Orca 设置里的 toolchainBinDir（宿主调用；createDispatch 的调用方不透传它） */
+    setOrcaToolchainBinDirSource: (get) => {
+      orcaToolchainBinDir = typeof get === 'function' ? get : () => '';
+    }
+  };
 }
 
 /** tinymist --version 只跑一次：结果缓存，`source` 是 Texpile 的 TinymistInfo 契约字段。
  *  必须是异步的：宿主与整个 DSH 共用一条事件循环，同步 spawn 会把面板正要加载的那批静态文件
- *  全卡在后面（杀毒软件第一次扫一个大体积 exe 可能要好几秒）。 */
-function tinymistInfo(program, probes) {
-  if (!program) return null;
+ *  全卡在后面（杀毒软件第一次扫一个大体积 exe 可能要好几秒）。
+ *
+ *  没装（program 为 null）或跑不起来时返回 null——安装器的 probe 就是它，靠这个 null 判断要不要下载。
+ *  `run` 只为测试替换：默认真的去跑 `<command> --version`。 */
+export function tinymistInfo(program, probes, run = runVersion) {
+  if (!program?.command) return null;
   const { command, source } = program;
   if (probes.has(command)) return probes.get(command);
   const probe = (async () => {
     let out = '';
     try {
-      out = await runVersion(command);
+      out = await run(command);
     } catch {
       return null;
     }
@@ -438,50 +529,38 @@ function runVersion(command) {
   });
 }
 
-/** PATH 目录 + 插件 bin 目录，按"先插件 bin 后 PATH"的优先级排列 */
-function searchDirs(binDir) {
-  const out = [];
-  if (binDir) out.push(binDir);
-  for (const dir of String(process.env.PATH || process.env.Path || '').split(delimiter)) {
-    if (dir) out.push(dir);
-  }
-  return out;
-}
-
-async function isToolFile(p) {
-  try {
-    if (!(await stat(p)).isFile()) return false;
-    if (process.platform !== 'win32') await access(p, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** 在 PATH 附近找一个可执行文件，返回绝对路径（找不到 null）。目录按顺序、目录内并行，不阻塞事件循环 */
-async function whichProgram(name, binDir) {
-  const exts = process.platform === 'win32' ? [`.exe`, `.cmd`, `.bat`, ''] : [''];
-  for (const dir of searchDirs(binDir)) {
-    const hits = await Promise.all(exts.map((ext) => isToolFile(join(dir, name + ext))));
-    const at = hits.indexOf(true);
-    if (at >= 0) return join(dir, name + exts[at]);
-  }
-  return null;
-}
-
-/** Preferences 里逐行显示的探测结果；tinymist 单独走 typst:resolve，这里不重复。
- *  每次进面板都会问一遍，结果缓存十分钟；`refresh` 强制重探。 */
-const PROBE_TOOLS = ['latexmk', 'pdflatex', 'lualatex', 'xelatex', 'biber', 'bibtex', 'latexindent', 'synctex', 'git'];
+/** Preferences 里逐行显示的探测结果，每次进面板都会问一遍。
+ *  tinymist 那一行的版本读的是 typst:resolve，但探针里也得有它（应用按 id 取）；
+ *  typst / pandoc / python / git 与 TeX 工具一起报，Word 导出和 MCP 用的也是同一批目录。 */
+const PROBE_TOOLS = [
+  'tinymist',
+  'typst',
+  'pandoc',
+  'python',
+  'git',
+  'latexmk',
+  'pdflatex',
+  'lualatex',
+  'xelatex',
+  'biber',
+  'bibtex',
+  'latexindent',
+  'synctex'
+];
 const PROBE_TTL_MS = 10 * 60_000;
 let probeCache = { key: '', at: 0, value: null };
 
-async function probeTools(binDir, refresh = false) {
-  const key = String(binDir || '');
-  const cached = probeCache.key === key && probeCache.value && Date.now() - probeCache.at < PROBE_TTL_MS ? probeCache.value : null;
-  if (cached && !refresh) return cached;
+/** 逐个工具找可执行文件，返回 Texpile 的 ToolProbe[]：{ id, found, command, detail }。
+ *  结果缓存十分钟，`refresh` 强制重探。缓存键带上工具目录：目录一变就不会端出旧结果，
+ *  invalidateToolchainCache() 则把缓存整个丢掉。 */
+async function probeTools({ binDir, extraDirs = [] } = {}, refresh = false) {
+  const key = JSON.stringify([String(binDir || ''), ...userToolDirs({ toolchainDirs: extraDirs })]);
+  const fresh = probeCache.key === key && probeCache.value && Date.now() - probeCache.at < PROBE_TTL_MS;
+  if (fresh && !refresh) return probeCache.value;
+  const dirs = resolveToolDirs({ binDir, extraDirs });
   const value = await Promise.all(
     PROBE_TOOLS.map(async (id) => {
-      const command = await whichProgram(id, binDir);
+      const command = findExecutable(id, { dirs });
       return command
         ? { id, found: true, command, detail: command }
         : { id, found: false, command: id };
@@ -508,4 +587,92 @@ function dirForms(entry) {
     exists: !!absolute && existsSync(absolute),
     real
   };
+}
+
+// ---- Typst 包（只读）----
+
+/** 包说明：`@命名空间/包名:主.次.修订`。三段都只允许字母、数字、下划线、连字符——它们会原样拼成
+ *  缓存目录下的路径，所以正则就得把 `..`、斜杠、反斜杠、盘符、冒号全部挡在外面。 */
+const PACKAGE_SPEC = /^@([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+):(\d+\.\d+\.\d+)$/;
+/** 包里只读这些文本文件：源码、清单，以及 typst 能读进来的数据。图片、字体与「跳回源码」无关。 */
+const PACKAGE_TEXT_EXT = new Set(['.typ', '.toml', '.txt', '.md', '.json', '.yaml', '.yml', '.csv', '.tsv', '.bib', '.xml']);
+/** 一个包最多读多少：一个异常大的包不该把宿主的事件循环和内存吃光 */
+const PACKAGE_FILE_LIMIT = 2000;
+const PACKAGE_FILE_BYTES = 2 * 1024 * 1024;
+const PACKAGE_TOTAL_BYTES = 16 * 1024 * 1024;
+
+/** 解析包说明，得到 { namespace, name, version }；不合规返回 null */
+export function parseTypstPackageSpec(spec) {
+  const m = PACKAGE_SPEC.exec(typeof spec === 'string' ? spec.trim() : '');
+  return m ? { namespace: m[1], name: m[2], version: m[3] } : null;
+}
+
+/** Typst 的包缓存目录，优先级从高到低：TYPST_PACKAGE_CACHE_PATH / TYPST_PACKAGE_PATH
+ *  （typst 自己认的环境变量，多个目录按平台分隔符拆开），然后是各平台的默认数据目录。 */
+export function typstPackageDirs(env = process.env) {
+  const configured = env.HOME || env.USERPROFILE;
+  const home = typeof configured === 'string' && configured ? configured : homedir();
+  const xdg = (name, fallback) => (typeof env[name] === 'string' && env[name].trim() ? env[name] : fallback);
+  const out = [];
+  for (const key of ['TYPST_PACKAGE_CACHE_PATH', 'TYPST_PACKAGE_PATH']) {
+    if (typeof env[key] === 'string') out.push(...env[key].split(delimiter));
+  }
+  if (typeof env.LOCALAPPDATA === 'string') out.push(join(env.LOCALAPPDATA, 'typst', 'packages'));
+  if (typeof env.APPDATA === 'string') out.push(join(env.APPDATA, 'typst', 'packages'));
+  out.push(join(home, 'Library', 'Caches', 'typst', 'packages'));
+  out.push(join(home, 'Library', 'Application Support', 'typst', 'packages'));
+  out.push(join(xdg('XDG_CACHE_HOME', join(home, '.cache')), 'typst', 'packages'));
+  out.push(join(xdg('XDG_DATA_HOME', join(home, '.local', 'share')), 'typst', 'packages'));
+  out.push(join(home, '.cache', 'typst', 'packages'));
+  out.push(join(home, '.local', 'share', 'typst', 'packages'));
+  return cleanDirList(out);
+}
+
+/** 递归读一个包目录里的文本文件，返回 { "包内相对路径": 内容 }（正斜杠分隔）；一个都没有返回 null。
+ *  不跟随符号链接：包目录里的链接可能指向缓存之外。 */
+async function readPackageFiles(dir) {
+  const files = {};
+  let count = 0;
+  let total = 0;
+  const walk = async (at, rel) => {
+    const entries = await readdir(at, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      if (count >= PACKAGE_FILE_LIMIT || total >= PACKAGE_TOTAL_BYTES) return;
+      const path = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) await walk(join(at, e.name), path);
+      else if (e.isFile() && PACKAGE_TEXT_EXT.has(extname(e.name).toLowerCase())) {
+        const file = join(at, e.name);
+        const size = (await stat(file).catch(() => null))?.size ?? 0;
+        if (size > PACKAGE_FILE_BYTES) continue;
+        const text = await readFile(file, 'utf8').catch(() => null);
+        if (text === null) continue;
+        files[path] = text;
+        count += 1;
+        total += size;
+      }
+    }
+  };
+  await walk(dir, '');
+  return count ? files : null;
+}
+
+/**
+ * typst:packageFiles —— 渲染端用包里的源码解析 `@preview/...` 里的定义（「公式跳回源码」）。
+ * 返回 { "typst.toml": "...", "lib.typ": "...", "src/x.typ": "..." }；包不存在、说明不合规、
+ * 或者目录经符号链接指到了缓存之外，一律返回 null（渲染端拿 null 当「这个包读不到」）。
+ */
+export async function typstPackageFiles(spec, env = process.env) {
+  const parsed = parseTypstPackageSpec(spec);
+  if (!parsed) return null;
+  for (const root of typstPackageDirs(env)) {
+    const dir = join(root, parsed.namespace, parsed.name, parsed.version);
+    // 真实路径必须还在缓存根目录里：三段路径已过正则，能越界的只剩符号链接
+    const [realRoot, realDir] = await Promise.all([realpath(root), realpath(dir)].map((p) => p.catch(() => null)));
+    if (!realRoot || !realDir) continue;
+    const inside = relative(realRoot, realDir);
+    if (!inside || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) continue;
+    const files = await readPackageFiles(dir);
+    if (files) return files;
+  }
+  return null;
 }

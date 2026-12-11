@@ -1,62 +1,209 @@
 // Word 导出（L2Word-mathtype 流水线）的宿主侧：
-// - doctor 体检：spawn L2Word 的 doctor.py --json，把环境五项（Word/MathType/pandoc/python/pywin32）
-//   的结构化结果交回给设置面板与导出入口。
+// - doctor 体检：spawn L2Word 的 doctor.py --json，把环境逐项（MathType / Word / pandoc / Python 依赖）
+//   的结构化结果交回给设置面板、导出入口与 MCP。缺没缺件由 evaluateDoctorReport() 从报告里算。
 // - skill 部署：把 vendor/L2Word 的 scripts/references 复制进 DSH 的技能目录，并生成一份
 //   Typst 入口的 SKILL.md——AGENT 对话驱动导出时读的就是这份操作手册。
 // L2Word（MIT）本体在 vendor/L2Word，随插件分发。
 import { spawn } from 'node:child_process';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildToolEnv, extraDirsOf, findExecutable } from './programs.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VENDOR = join(HERE, '..', '..', 'vendor', 'L2Word');
 const SKILL_DIR_NAME = 'l2word-typst';
 
-/** 跑一段 python 脚本收集 stdout；python 不在 PATH 时给可操作的错误 */
-function runPython(args, cwd, timeoutMs = 60_000) {
+/**
+ * Python 解释器候选，按尝试顺序：python、python3（非 Windows 上 python3 在前，那边 `python` 可能是 2 或没有），
+ * Windows 再加 py 启动器（命令是 `py -3`）。用户配置的工具目录（extraDirs）排在 PATH 前面。
+ * 找不到的候选不列；一个都没有时保留裸的 `python`，让启动时拿到系统给的错误再报给用户。
+ */
+export function pythonCandidates({ binDir, extraDirs = [], env = process.env } = {}) {
+	const names = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+	const out = [];
+	for (const name of names) {
+		const command = findExecutable(name, { binDir, extraDirs, env });
+		if (command) out.push({ command, args: [] });
+	}
+	if (process.platform === 'win32') {
+		const launcher = findExecutable('py', { binDir, extraDirs, env });
+		if (launcher) out.push({ command: launcher, args: ['-3'] });
+	}
+	return out.length ? out : [{ command: 'python', args: [] }];
+}
+
+/**
+ * 跑一段 python 脚本收集 stdout，逐个候选解释器试，第一个正常退出（退出码 0）的为准。
+ * 不能把「启动成功」当成「有 Python」：Windows 上 `python` 常是微软商店的占位程序，
+ * 起得来、却以 9009 退出——所以每个候选都要看退出码，不行就换下一个。
+ * 不经过 shell：参数原样交给解释器，路径里有空格、有引号都不用拼命令行。
+ *
+ * 返回 { ok, code, out, err, python }；全都起不来时返回 { ok: false, error }。
+ * spawn 可选：起进程的实现，默认 node:child_process 的（测试用它替身）。
+ */
+function runPython(args, { cwd, binDir, extraDirs = [], env = process.env, timeoutMs = 90_000, spawn: spawnImpl = spawn } = {}) {
 	return new Promise((resolve) => {
-		let child;
-		try {
-			child = spawn('python', args, { cwd, shell: true });
-		} catch (e) {
-			resolve({ ok: false, error: `无法启动 python：${String(e?.message || e)}` });
-			return;
-		}
-		let out = '';
-		let err = '';
+		const candidates = pythonCandidates({ binDir, extraDirs, env });
+		const childEnv = buildToolEnv({ binDir, extraDirs, env });
+		let child = null;
+		/** 第一个「起得来但没跑成」的结果：所有候选都不行时拿它报错，比 ENOENT 有信息量 */
+		let failed = null;
+		const finish = (result) => {
+			clearTimeout(timer);
+			resolve(result);
+		};
+		const next = (i) => {
+			if (i >= candidates.length) {
+				finish(
+					failed ?? {
+						ok: false,
+						error: 'python 不可用（ENOENT）。请安装 Python 3，或把它所在目录加进偏好设置的工具目录。'
+					}
+				);
+				return;
+			}
+			const { command, args: prefix } = candidates[i];
+			const current = { out: '', err: '' };
+			let done = false;
+			try {
+				child = spawnImpl(command, [...prefix, ...args], { cwd, env: childEnv, windowsHide: true });
+			} catch (e) {
+				failed ??= { ok: false, error: `无法启动 python：${String(e?.message || e)}` };
+				next(i + 1);
+				return;
+			}
+			child.stdout?.on('data', (d) => (current.out += d));
+			child.stderr?.on('data', (d) => (current.err += d));
+			// 一个候选只结算一次（error 之后有的平台还会再来 close）
+			child.once('error', (e) => {
+				if (done) return;
+				done = true;
+				// ENOENT 不值得报给用户（后面还有候选）；别的启动错误（EACCES 等）留作最终的错误说明
+				if (e?.code && e.code !== 'ENOENT') failed ??= { ok: false, error: `无法启动 python（${e.code}）` };
+				next(i + 1);
+			});
+			child.once('close', (code) => {
+				if (done) return;
+				done = true;
+				if (code === 0) {
+					finish({ ok: true, code, out: current.out, err: current.err, python: { command, args: prefix } });
+					return;
+				}
+				failed ??= { ok: false, code, out: current.out, err: current.err };
+				next(i + 1);
+			});
+		};
 		const timer = setTimeout(() => {
-			child.kill();
-			resolve({ ok: false, error: '体检超时（60s）' });
+			child?.kill();
+			finish({ ok: false, error: `体检超时（${Math.round(timeoutMs / 1000)}s）` });
 		}, timeoutMs);
-		child.stdout.on('data', (d) => (out += d));
-		child.stderr.on('data', (d) => (err += d));
-		child.on('error', (e) => {
-			clearTimeout(timer);
-			resolve({ ok: false, error: `python 不可用（${e.code ?? 'ENOENT'}）。请在 PATH 提供 python，或在偏好设置确认。` });
-		});
-		child.on('close', (code) => {
-			clearTimeout(timer);
-			resolve({ ok: code === 0, code, out, err });
-		});
+		next(0);
 	});
 }
 
-/** 环境体检：doctor.py --json 的结构化结果（mathType/word/python/deps 各项） */
-export async function doctor() {
+/**
+ * 从 doctor.py --json 的报告里算出每一项的状态。
+ *
+ * 为什么不看看退出码了事：`doctor.py --json` 的分支先于结论判定，缺 pandoc / Word / MathType
+ * 时照样退出 0——按退出码算出来的 blocked 永远是 false。规则与 doctor.py 的 verdict() 一致，
+ * 多出一条：当前解释器没有 pywin32 时，只要机器上另有一套装齐了（interpreters 里的 ready）也算过。
+ *
+ * 返回 { blocked, checks, blockers }：
+ *   checks   每项 { id, label, ok, detail? }，id 就是报告里的字段路径
+ *   blockers 没过的那些 { id, message }，message 是照搬 doctor.py 的处置建议
+ */
+export function evaluateDoctorReport(report) {
+	const r = report && typeof report === 'object' ? report : {};
+	const section = (v) => (v && typeof v === 'object' ? v : {});
+	const mathType = section(r.mathType);
+	const word = section(r.word);
+	const deps = section(r.deps);
+	const tools = section(r.tools);
+	const interpreters = Array.isArray(r.interpreters) ? r.interpreters.filter((i) => i && typeof i === 'object') : [];
+	// 另一套能跑流水线的 Python（interpreters 里的 ready = win32com + lxml + docx 都能导入）
+	const alternative = interpreters.find((i) => i.ready === true) ?? null;
+
+	const checks = [];
+	const blockers = [];
+	const check = (id, label, ok, message, detail) => {
+		checks.push({ id, label, ok: Boolean(ok), ...(detail ? { detail } : {}) });
+		if (!ok) blockers.push({ id, message });
+	};
+
+	const dotm = typeof mathType.addin_dotm === 'string' ? mathType.addin_dotm : '';
+	check(
+		'mathType.dir',
+		'MathType',
+		mathType.dir,
+		'未找到 MathType 安装 —— 后端无法落地，必须先装 MathType 7 桌面完整版',
+		mathType.dir
+	);
+	check(
+		'mathType.prog_id',
+		'Equation.DSMT4 ProgID',
+		mathType.prog_id,
+		'Equation.DSMT4 未注册 —— Word 无法创建 MathType OLE 对象'
+	);
+	check(
+		'mathType.addin_dotm',
+		'MathType Commands add-in',
+		mathType.addin_dotm,
+		'MathType 安装目录里没有 Office Support\\*\\MathType Commands*.dotm —— 安装不完整，需要修复安装',
+		dotm.split(/[\\/]/).pop()
+	);
+	check('word.registered', 'Microsoft Word', word.registered, '未检测到桌面版 Word（LibreOffice/WPS 不替代）', word.version);
+	check(
+		'word.addin',
+		'Word STARTUP add-in',
+		word.addin,
+		'加载项不在 Word STARTUP 中 —— S4 无法调用 Toggle TeX。' +
+			(dotm
+				? `把 "${dotm}" 复制到 ${word.startup_dir ?? '%APPDATA%\\Microsoft\\Word\\STARTUP'}`
+				: '先修复 MathType 安装')
+	);
+	check('deps.lxml', 'Python lxml', deps.lxml, '缺少 Python 依赖 lxml（pip install lxml）');
+	check('deps.python-docx', 'python-docx', deps['python-docx'], '缺少 Python 依赖 python-docx（pip install python-docx）');
+	// 当前解释器没有 pywin32 时，机器上另有一套装齐了的（ready）也算过：流水线换那套解释器跑
+	check(
+		'deps.pywin32',
+		'pywin32',
+		deps.pywin32 || alternative,
+		'全机找不到装了 pywin32 的 Python（pip install pywin32）',
+		!deps.pywin32 && alternative ? alternative.path : undefined
+	);
+	check(
+		'tools.pandoc',
+		'pandoc',
+		tools.pandoc,
+		'未找到 pandoc —— S3 无法生成 docx（winget install JohnMacFarlane.Pandoc）',
+		tools.pandoc
+	);
+	return { blocked: blockers.length > 0, checks, blockers };
+}
+
+/**
+ * 环境体检：doctor.py --json 的结构化结果（mathType/word/python/deps 各项）加上逐项判定。
+ * extraDirs / getExtraDirs 二选一：用户配置的工具目录，找 python 与 pandoc 时排在 PATH 前面。
+ * env / spawn 可选：找解释器时读的环境、起进程的实现（测试用）。
+ */
+export async function doctor({ binDir, extraDirs, getExtraDirs, env, spawn } = {}) {
 	if (!existsSync(join(VENDOR, 'scripts', 'doctor.py'))) {
 		return { ok: false, error: 'vendor/L2Word 缺失（插件安装不完整）' };
 	}
-	const r = await runPython(['scripts/doctor.py', '--json'], VENDOR);
+	const dirs = extraDirs ?? extraDirsOf(getExtraDirs);
+	const r = await runPython(['scripts/doctor.py', '--json'], { cwd: VENDOR, binDir, extraDirs: dirs, env, spawn });
 	if (!r.ok && !r.out) return { ok: false, error: r.error || r.err || `doctor 退出码 ${r.code}` };
 	// doctor 在缺件时也会打印 JSON（--json 分支先于退出码判定），优先解析
 	const jsonStart = r.out.indexOf('{');
-	if (jsonStart >= 0) {
+	const jsonEnd = r.out.lastIndexOf('}');
+	if (jsonStart >= 0 && jsonEnd > jsonStart) {
 		try {
-			const report = JSON.parse(r.out.slice(jsonStart));
-			return { ok: true, report, blocked: !r.ok };
+			const report = JSON.parse(r.out.slice(jsonStart, jsonEnd + 1));
+			// 出口码不可信（恒为 0）：缺没缺件只能从报告里算
+			const { blocked, checks, blockers } = evaluateDoctorReport(report);
+			return { ok: true, report, blocked, checks, blockers, python: r.python };
 		} catch {
 			/* 落到通用错误 */
 		}

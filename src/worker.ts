@@ -2,17 +2,21 @@
 // Runs a loopback 127.0.0.1 HTTP host serving the full Typwriter SPA + tinymist LSP + L2Word,
 // keeps alive via the statusBarItem, syncs with the focused Orca workspace, and drives
 // Orca's embedded browser tab + sidebar Components panel.
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
 import type {
   ActiveAgentInfo,
   CompileResult,
   InstalledAgentInfo,
+  OrcaActionResult,
   OrcaWorkspaceInfo,
   TypwriterStatus
 } from './protocol';
+import { assertInsideRoots } from './host/fsops.js';
 import { OrcaTypwriterHostServer, listTypFiles } from './orca/host-server.js';
+import { runOrcaJson } from './orca/orca-cli.js';
+import { openOrcaDiff } from './orca/orca-git.js';
 import { openInOrcaTab } from './orca/open-tab.js';
 import { normalizeOrcaLocale, workerStrings } from './orca/locale.js';
 
@@ -26,15 +30,22 @@ function toJson<T>(value: T): T {
 }
 
 let activeHost: OrcaTypwriterHostServer | null = null;
-let currentOrcaWorkspace: { id: string | null; name: string | null; path: string | null } = {
+type FocusedOrcaWorkspace = { id: string | null; name: string | null; path: string | null; branch: string | null };
+let currentOrcaWorkspace: FocusedOrcaWorkspace = {
   id: null,
   name: null,
-  path: null
+  path: null,
+  branch: null
 };
 let cachedOrcaWorkspaces: OrcaWorkspaceInfo[] = [];
 let isCompiling = false;
 let lastCompile: CompileResult | null = null;
 let sessionTabAuthenticated = false;
+
+/** A branch as Orca reports it; a folder workspace or a detached worktree has none. */
+function cleanBranch(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
 
 function systemLocale(): string {
   try {
@@ -53,11 +64,7 @@ async function readSetting<T>(orca: OrcaWorkerApi, key: string, fallback: T): Pr
   }
 }
 
-async function resolveFocusedOrcaWorkspace(orca: OrcaWorkerApi): Promise<{
-  id: string | null;
-  name: string | null;
-  path: string | null;
-}> {
+async function resolveFocusedOrcaWorkspace(orca: OrcaWorkerApi): Promise<FocusedOrcaWorkspace> {
   try {
     const [ctx, list] = await Promise.all([
       orca.host.call('workspace.readContext').catch(() => null),
@@ -70,18 +77,21 @@ async function resolveFocusedOrcaWorkspace(orca: OrcaWorkerApi): Promise<{
           id: String(w.id),
           name: String(w.name || w.path),
           path: String(w.path),
-          kind: String(w.kind || 'folder')
+          kind: String(w.kind || 'folder'),
+          branch: cleanBranch(w.branch)
         }));
     }
     if (!ctx?.workspaceId) {
-      currentOrcaWorkspace = { id: null, name: ctx?.displayName ?? null, path: null };
+      currentOrcaWorkspace = { id: null, name: ctx?.displayName ?? null, path: null, branch: cleanBranch(ctx?.branch) };
       return currentOrcaWorkspace;
     }
     const hit = list?.workspaces?.find((w) => w.id === ctx.workspaceId);
     currentOrcaWorkspace = {
       id: ctx.workspaceId,
       name: hit?.name ?? ctx.displayName ?? null,
-      path: hit?.path ?? null
+      path: hit?.path ?? null,
+      // the list names the worktree's branch; the focused context says it too, for older hosts
+      branch: cleanBranch(hit?.branch) ?? cleanBranch(ctx.branch)
     };
     return currentOrcaWorkspace;
   } catch {
@@ -168,6 +178,7 @@ async function buildStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): 
     activeRoot,
     orcaWorkspacePath: currentOrcaWorkspace.path,
     orcaWorkspaceName: currentOrcaWorkspace.name,
+    orcaWorkspaceBranch: currentOrcaWorkspace.branch,
     mainFile,
     typFiles,
     compiling: isCompiling,
@@ -269,6 +280,47 @@ async function runCompile(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer, fi
   }
 }
 
+/**
+ * Orca's own diff tab for the bound paper: one file (confined to the bound folder or the focused
+ * workspace) or every git-changed file. Never throws.
+ */
+async function openDiffInOrca(host: OrcaTypwriterHostServer, file?: unknown): Promise<OrcaActionResult> {
+  const roots = [await host.store.getActiveRoot(), currentOrcaWorkspace.path].filter(
+    (r): r is string => typeof r === 'string' && r.trim().length > 0
+  );
+  if (!roots.length) return { ok: false, error: 'No paper folder or Orca workspace is bound' };
+  try {
+    const root: string = await assertInsideRoots(roots[0], roots);
+    const wanted = typeof file === 'string' && file.trim() ? file.trim() : null;
+    const filePath: string | null = wanted ? await assertInsideRoots(isAbsolute(wanted) ? wanted : resolve(root, wanted), roots) : null;
+    return (await openOrcaDiff({ root, filePath, cli: { runOrcaJson } })) as OrcaActionResult;
+  } catch (err) {
+    const e = err as { message?: string; code?: string };
+    return { ok: false, error: String(e?.message || err), ...(typeof e?.code === 'string' ? { code: e.code } : {}) };
+  }
+}
+
+/**
+ * Toggle Orca's Source Control sidebar. `commands.run` needs the `workspace:write` capability, which
+ * the manifest does not ask for: without that grant this answers at once instead of making a call
+ * Orca would refuse, and any other refusal (an older host) is reported, never thrown.
+ */
+async function openSourceControl(orca: OrcaWorkerApi): Promise<OrcaActionResult> {
+  if (!orca.host.has('commands.run')) {
+    return { ok: false, error: 'This Orca does not let plugins open Source Control', code: 'unavailable' };
+  }
+  if (!orca.grantedCapabilities?.includes('workspace:write')) {
+    return { ok: false, error: 'Opening Source Control needs the workspace:write capability', code: 'capability_denied' };
+  }
+  try {
+    await orca.host.call('commands.run', { action: 'sidebar.sourceControl.toggle' });
+    return { ok: true };
+  } catch (err) {
+    const e = err as { message?: string; code?: string };
+    return { ok: false, error: String(e?.message || err), ...(typeof e?.code === 'string' ? { code: e.code } : {}) };
+  }
+}
+
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const configuredPort = await readSetting<number>(orca, 'serverPort', DEFAULT_PORT);
   const preferredPort = configuredPort > 0 ? configuredPort : DEFAULT_PORT;
@@ -289,6 +341,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onLog: (msg: string) => orca.log(msg)
   });
   activeHost = host;
+  // the workbench page's "Open Source Control" (RPC orca:openSourceControl) needs Orca's window,
+  // which only this worker can reach
+  host.dispatch?.setOpenSourceControl?.(() => openSourceControl(orca));
 
   if (orca.host.has('editor.readTypography')) {
     const typo = await orca.host.call('editor.readTypography').catch(() => null);
@@ -451,6 +506,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } catch (err) {
       return toJson({ ok: false, action: 'remove' as const, error: String((err as Error)?.message || err) });
     }
+  });
+
+  // ---- Orca-native git views ----
+  orca.panels.handle('typwriter.openOrcaDiff', async (input) => {
+    return toJson(await openDiffInOrca(host, input?.file));
+  });
+
+  orca.panels.handle('typwriter.openSourceControl', async () => {
+    return toJson(await openSourceControl(orca));
   });
 
   // ---- Command palette & status bar commands ----

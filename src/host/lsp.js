@@ -11,10 +11,14 @@
 //   - 旧进程被 stop 替换后，它的 close/error 事件不再清掉新进程的引用（以前会丢消息），
 //     也会从追踪表里移除；stop/teardown 会杀掉所有遗留子进程。
 //   - initialize 消息不再用 8KB 长度猜：直接解析（≤1MB），请求内容大时也能正确重放。
-import { spawn } from 'node:child_process';
+//
+// 2026-12-11 工具链目录动态化：找 tinymist 不再只看托管 binDir，而是每次 start() 时按
+// 「用户配置目录 → 托管 → 随包 → PATH」现解析（programs.js）。正在运行的进程不会被悄悄换掉
+// （渲染端还连着它）；目录变了走 invalidate() / restartIfRunning()，见这两个方法的注释。
+import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { findTinymist, toolEnv } from './programs.js';
+import { dirname, join, resolve } from 'node:path';
+import { buildToolEnv, extraDirsOf, findTinymist } from './programs.js';
 
 const FRAME_HEADER = /Content-Length:\s*(\d+)/i;
 /** 超过这个长度的客户端消息不再尝试解析（正常 LSP 消息远小于它） */
@@ -25,15 +29,27 @@ const QUEUE_LIMIT = 400;
 const QUEUE_TIMEOUT_MS = 20_000;
 
 export class LspHost {
+  /** 起进程的实现（构造时可替换） */
+  #spawn;
+
   /**
    * @param binDir 自带 tinymist 的目录
    * @param emit   (channel, payload) => void  单向下发
    * @param logger 可选：{ write(line) } 宿主持久日志
+   * @param pidFile 可选：孤儿清理账本
+   * @param opts.getExtraDirs 可选：() => string[] 用户配置的工具目录（每次 start 现问，读到的是最新设置）
+   * @param opts.spawn 可选：起进程的实现，默认 node:child_process 的 spawn（测试用它替身）
    */
-  constructor(binDir, emit, logger, pidFile) {
+  constructor(binDir, emit, logger, pidFile, { getExtraDirs, spawn: spawnImpl } = {}) {
     this.binDir = binDir;
     this.emit = emit;
     this.logger = logger;
+    this.getExtraDirs = typeof getExtraDirs === 'function' ? getExtraDirs : () => [];
+    this.#spawn = spawnImpl ?? nodeSpawn;
+    /** 当前进程是从哪个可执行文件起的：stopIfRunningFrom() 据此判断是不是托管的那一份 */
+    this.command = null;
+    /** 工具链目录变过：下一次 start(root) 不复用在跑的进程（见 invalidate） */
+    this.stale = false;
     /** 孤儿清理账本：宿主代际更替（进程被杀/重启）后，旧 LSP 子进程会成为无主孤儿——
      *  编辑器重连只会开新进程，孤儿继续吃内存并让状态排查混乱。构造时按账本收割。 */
     this.pidFile = pidFile ?? null;
@@ -155,8 +171,13 @@ export class LspHost {
     }
   }
 
+  /** 用户配置的工具目录（每次 start 现问，读到的是最新设置；读失败按「没有」处理，见 programs.js#extraDirsOf） */
+  #extraDirs() {
+    return extraDirsOf(this.getExtraDirs);
+  }
+
   #exe() {
-    return findTinymist(this.binDir)?.command ?? 'tinymist';
+    return findTinymist(this.binDir, false, this.#extraDirs())?.command ?? 'tinymist';
   }
 
   #env() {
@@ -165,20 +186,59 @@ export class LspHost {
       join(sysRoot, 'System32'),
       join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0')
     ] : [];
-    return toolEnv(this.binDir, sysDirs);
+    return buildToolEnv({ binDir: this.binDir, extraDirs: this.#extraDirs(), windowsDirs: sysDirs });
+  }
+
+  /** 工具链目录变了。正在跑的 server 不动（它的会话照常），但下一次 start(root) 不再复用它：
+   *  新目录可能把 tinymist 解析到别处，得重新起进程才用得上。 */
+  invalidate() {
+    this.stale = true;
+  }
+
+  /** 显式重启：有进程在跑才动。旧进程收掉后补发一次 `typst:lsp:exit` 再按新目录重新起一个——
+   *  渲染端只在收到 exit 时重建会话、对新进程重新 initialize；不发的话它会继续对着一个
+   *  没握过手的进程发请求。没有进程在跑时什么都不做（下次 start 本来就会用新目录）。 */
+  restartIfRunning() {
+    if (!this.child) return { restarted: false, root: this.root };
+    const root = this.root;
+    this.stop();
+    this.emit('typst:lsp:exit', null);
+    this.start(root);
+    return { restarted: true, root };
+  }
+
+  /** 只收掉从 `dir` 里启动的 server：删除/覆盖托管二进制之前用（Windows 上运行中的 exe 删不掉）。
+   *  不在这里重启——文件马上要被换掉，渲染端收到 exit 后重连时 start() 会自己重新解析。 */
+  stopIfRunningFrom(dir) {
+    if (!this.child || !this.command || !dir) return false;
+    let fromDir = false;
+    try {
+      const a = dirname(resolve(this.command));
+      const b = resolve(dir);
+      fromDir = process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+    } catch {
+      fromDir = false;
+    }
+    if (!fromDir) return false;
+    this.stop();
+    this.emit('typst:lsp:exit', null);
+    return true;
   }
 
   /** 起一个 server；同一根目录且进程活着就复用（不重启）。
    *  渲染端会在开关预览面板、会话重建时短时间内重复 start——无条件 stop+重启会把
    *  刚拿到 preview 端口的进程杀掉，还会跟渲染端的会话重建互相触发成无限循环
-   *  （重启→exit→重建→又 start）。已握过手的进程由 send() 重放 initialize 响应接客。 */
+   *  （重启→exit→重建→又 start）。已握过手的进程由 send() 重放 initialize 响应接客。
+   *  例外是工具链目录变过（invalidate）：渲染端每次 start 都会重新 initialize，所以换成新进程是安全的。 */
   start(root) {
-    if (this.child && this.root === root) return { ok: true, command: this.#exe(), reused: true };
+    if (this.child && this.root === root && !this.stale) {
+      return { ok: true, command: this.command ?? this.#exe(), reused: true };
+    }
     this.stop();
     const exe = this.#exe();
     let child;
     try {
-      child = spawn(exe, ['lsp'], {
+      child = this.#spawn(exe, ['lsp'], {
         cwd: root && existsSync(root) ? root : process.cwd(),
         env: this.#env(),
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -190,6 +250,8 @@ export class LspHost {
     }
     this.child = child;
     this.root = root;
+    this.command = exe;
+    this.stale = false;
     this.gen += 1;
     const gen = this.gen;
     this.children.add(child);
