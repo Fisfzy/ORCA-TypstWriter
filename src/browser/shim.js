@@ -86,6 +86,8 @@
       hostStaleBanner: '写作台的宿主代码已更新，但 Orca 还在运行旧版本，新功能暂时不可用。请在 Orca 的「插件」页把 Typwriter 关掉再打开，或重启 Orca。',
       hostStaleDismiss: '知道了',
       switchedAgentNewChat: '已切换到 {agent}，并开启新对话',
+      keptLiveSessionModel: '当前对话继续使用 {current}；新对话将使用 {next}。',
+      agentDefaultModel: '默认模型',
       turnDiffSummary: 'AI 本轮修改了 {files} 个文件 (+{added} / -{removed})',
       viewDiff: '查看 Diff',
       revertTurn: '撤销本轮',
@@ -144,6 +146,8 @@
       hostStaleBanner: '寫作台的宿主程式碼已更新，但 Orca 仍在執行舊版本。請在 Orca 外掛頁面停用並重新啟用 Typwriter，或重啟 Orca。',
       hostStaleDismiss: '知道了',
       switchedAgentNewChat: '已切換到 {agent}，並開啟新對話',
+      keptLiveSessionModel: '目前對話繼續使用 {current}；新對話將使用 {next}。',
+      agentDefaultModel: '預設模型',
       turnDiffSummary: 'AI 本輪修改了 {files} 個檔案 (+{added} / -{removed})',
       viewDiff: '查看 Diff',
       revertTurn: '復原本輪',
@@ -202,6 +206,8 @@
       hostStaleBanner: 'Der Typwriter-Host wurde aktualisiert, aber Orca führt noch eine ältere Version aus. Bitte Typwriter neu starten.',
       hostStaleDismiss: 'OK',
       switchedAgentNewChat: 'Zu {agent} gewechselt und ein neuer Chat gestartet',
+      keptLiveSessionModel: 'Dieser Chat nutzt weiterhin {current}; neue Chats verwenden {next}.',
+      agentDefaultModel: 'das Standardmodell',
       turnDiffSummary: 'Die KI hat in dieser Runde {files} Datei(en) geändert (+{added} / -{removed})',
       viewDiff: 'Diff anzeigen',
       revertTurn: 'Runde rückgängig',
@@ -260,6 +266,8 @@
       hostStaleBanner: 'O código do host do Typwriter foi atualizado, mas o Orca ainda executa uma versão antiga. Reinicie o plugin ou o Orca.',
       hostStaleDismiss: 'Entendi',
       switchedAgentNewChat: 'Trocado para {agent} e novo chat iniciado',
+      keptLiveSessionModel: 'Este chat continua usando {current}; novos chats usarão {next}.',
+      agentDefaultModel: 'o modelo padrão',
       turnDiffSummary: 'A IA alterou {files} arquivo(s) nesta rodada (+{added} / -{removed})',
       viewDiff: 'Ver Diff',
       revertTurn: 'Reverter rodada',
@@ -318,6 +326,8 @@
       hostStaleBanner: 'Typwriter host code on disk is newer than the running Orca worker. Reload Typwriter in Plugins or restart Orca.',
       hostStaleDismiss: 'Dismiss',
       switchedAgentNewChat: 'Switched to {agent} and started a new chat',
+      keptLiveSessionModel: 'This chat stays on {current}; new chats will use {next}.',
+      agentDefaultModel: 'the default model',
       turnDiffSummary: 'AI changed {files} file(s) (+{added} / -{removed})',
       viewDiff: 'View Diff',
       revertTurn: 'Revert Turn',
@@ -2835,13 +2845,32 @@
   }
 
   // ---- 接线 ----
-  // 写作台切完模型/代理：同步名字；在已有对话的会话上换代理时宿主会另起一个新会话，这里说一声
+  /** 「模型名 · 思考强度」：名字取 modelCatalog 里的显示名，没选模型就是「默认模型」 */
+  function modelLabel(sel) {
+    if (!sel || !sel.model || sel.model === 'default') return tr('agentDefaultModel');
+    var name = String(sel.model);
+    for (var i = 0; i < agentGroups.length; i++) {
+      var g = agentGroups[i];
+      if (!g || g.id !== sel.provider || !Array.isArray(g.models)) continue;
+      for (var j = 0; j < g.models.length; j++) {
+        if (g.models[j] && g.models[j].id === sel.model && g.models[j].name) name = String(g.models[j].name);
+      }
+    }
+    return sel.reasoningEffort ? name + ' · ' + sel.reasoningEffort : name;
+  }
+
+  // 写作台切完模型/代理：同步名字；在已有对话的会话上换代理时宿主会另起一个新会话，这里说一声。
+  // 只换模型时对话保留：Orca 不能给已启动的对话换模型，说清楚这个对话还在用什么、新对话用什么
   window.addEventListener('typwriter:agent-selected', function (ev) {
     var d = ev && ev.detail;
     if (!d || typeof d !== 'object') return;
     if (d.selected && d.selected.provider) setActiveAgent(d.selected.provider, d.newAgent);
     if (d.switchedAgentOnLiveSession) {
       showToast(tr('switchedAgentNewChat', { agent: d.newAgent || agentName || 'Orca' }), 4500);
+    } else if (d.keptLiveSession && d.sessionModel) {
+      var current = modelLabel(d.sessionModel);
+      var next = modelLabel(d.selected);
+      if (current !== next) showToast(tr('keptLiveSessionModel', { current: current, next: next }), 6500);
     }
     refreshAgentPill();
   });

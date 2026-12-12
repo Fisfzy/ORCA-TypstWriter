@@ -12,6 +12,8 @@ import { runOrcaJson } from './orca-cli.js';
 const MODEL_CACHE_TTL_MS = 5 * 60_000;
 const MODEL_PROBE_TIMEOUT_MS = 8_000;
 const WORKTREE_CACHE_TTL_MS = 15_000;
+/** A draft nobody ever sent a message in is forgotten after a week. */
+const BLANK_DRAFT_TTL_MS = 7 * 24 * 60 * 60_000;
 
 // Most turns end within seconds: poll quickly right after a message lands, then back off.
 const POLL_FAST_WINDOW_MS = 15_000;
@@ -167,6 +169,15 @@ export function entriesToWireEvents(entries, { ownRpcIds, startSeq = 1, now = Da
   }
 
   return events;
+}
+
+/**
+ * A conversation Typwriter started itself. Orca's own chats never become Typwriter conversations;
+ * entries older builds adopted from `orca agent list` (keyed by the Orca session id, no `origin`)
+ * stay on disk but are no longer listed or reattached.
+ */
+function isTypwriterEntry(entry) {
+  return Boolean(entry) && (entry.origin === 'typwriter' || String(entry.sessionId || '').startsWith('draft-'));
 }
 
 function normalizeAgents(agents) {
@@ -719,8 +730,10 @@ export class OrcaSessionManager {
 
   /**
    * Persist the agent/model/effort selection and apply it to `sessionId`.
-   * A live Orca session cannot change its agent (`orca agent send` keeps the launched one), so
-   * switching agent there continues in a fresh draft and reports `nextSessionId`.
+   * A live Orca session cannot change its agent or model (`orca agent send` keeps what it was
+   * launched with). Switching agent there continues in a fresh draft and reports `nextSessionId`;
+   * switching only the model keeps the conversation as it is, saves the choice for new conversations
+   * and reports the model the conversation still runs as `sessionModel`.
    */
   async selectModel({ sessionId, provider, model, reasoningEffort, autoSwitchSession = true } = {}) {
     const prev = await this.getCurrentSelection();
@@ -770,10 +783,16 @@ export class OrcaSessionManager {
       };
     }
 
-    entry.model = next.model;
-    entry.reasoningEffort = next.reasoningEffort;
-    await this.#saveSessions();
-    return { selected: next };
+    // Same agent, other model: the launched conversation keeps its model; new ones take the choice.
+    return {
+      selected: next,
+      keptLiveSession: true,
+      sessionModel: {
+        provider: entry.agent || next.provider,
+        model: entry.model ?? null,
+        reasoningEffort: entry.reasoningEffort ?? null
+      }
+    };
   }
 
   async modelInfo() {
@@ -801,71 +820,66 @@ export class OrcaSessionManager {
     };
   }
 
+  /**
+   * Typwriter's own conversations, newest first. Orca's other chats are never listed, even in the
+   * paper's own workspace; `orca agent list` only refreshes the time and title of conversations
+   * Typwriter launched. Drafts that never got a message are forgotten after a week.
+   */
   async listSessions() {
     const map = await this.#loadSessions();
-    const [agentRes, worktrees] = await Promise.all([
-      this.cli.runOrcaJson(['agent', 'list'], { timeoutMs: 10_000 }),
-      this.#getWorktrees()
-    ]);
-
-    const worktreePathById = new Map();
-    for (const w of worktrees) {
-      if (w?.worktreeId && w?.path) worktreePathById.set(w.worktreeId, w.path);
+    const now = Date.now();
+    let pruned = false;
+    for (const [key, entry] of Object.entries(map)) {
+      const stale =
+        entry &&
+        isTypwriterEntry(entry) &&
+        entry.blank &&
+        !entry.orcaSessionId &&
+        now - (Number(entry.updatedAt || entry.createdAt) || 0) > BLANK_DRAFT_TTL_MS;
+      if (stale) {
+        delete map[key];
+        pruned = true;
+      }
     }
+    if (pruned) await this.#saveSessions();
+
+    const agentRes = await this.cli.runOrcaJson(['agent', 'list'], { timeoutMs: 10_000 });
 
     const byKey = new Map();
+    const byRealId = new Map();
     for (const entry of Object.values(map)) {
-      if (!entry || !entry.sessionId) continue;
-      byKey.set(entry.sessionId, {
+      if (!entry || !entry.sessionId || !isTypwriterEntry(entry)) continue;
+      const item = {
         sessionId: entry.sessionId,
-        updatedAt: entry.updatedAt || entry.createdAt || Date.now(),
+        updatedAt: entry.updatedAt || entry.createdAt || now,
         cwd: String(entry.cwd || '').replace(/\\/g, '/'),
         blank: Boolean(entry.blank),
         agent: entry.agent || 'claude',
+        model: entry.model ?? null,
+        reasoningEffort: entry.reasoningEffort ?? null,
+        launched: Boolean(entry.orcaSessionId),
         title: entry.title || null
-      });
+      };
+      byKey.set(entry.sessionId, item);
+      if (entry.orcaSessionId) byRealId.set(String(entry.orcaSessionId), item);
     }
-
-    // Track real orcaSessionIds already mapped to a draft/local entry
-    const mappedRealIds = new Set(
-      Object.values(map)
-        .map((e) => e?.orcaSessionId)
-        .filter(Boolean)
-    );
 
     const liveAgents = agentRes.ok && Array.isArray(agentRes.result?.agents) ? agentRes.result.agents : [];
     for (const a of liveAgents) {
-      if (!a?.orcaSessionId || a.kind !== 'chat') continue;
-      const realId = String(a.orcaSessionId);
-      if (mappedRealIds.has(realId)) {
-        // Update timestamp & title of the matching local entry
-        for (const entry of Object.values(map)) {
-          if (entry?.orcaSessionId === realId) {
-            const existing = byKey.get(entry.sessionId);
-            if (existing) {
-              existing.updatedAt = Math.max(existing.updatedAt, Number(a.updatedAt) || 0);
-              if (!existing.title && a.title) existing.title = a.title;
-            }
-          }
-        }
-        continue;
-      }
-      const cwd = (worktreePathById.get(a.worktreeId) || '').replace(/\\/g, '/');
-      if (!cwd) continue;
-      byKey.set(realId, {
-        sessionId: realId,
-        updatedAt: Number(a.updatedAt) || Date.now(),
-        cwd,
-        blank: false,
-        agent: String(a.agent || 'claude'),
-        title: a.title || null
-      });
+      const item = a?.orcaSessionId ? byRealId.get(String(a.orcaSessionId)) : null;
+      if (!item) continue;
+      item.updatedAt = Math.max(item.updatedAt, Number(a.updatedAt) || 0);
+      if (!item.title && a.title) item.title = a.title;
     }
 
     const items = [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
     return { items };
   }
 
+  /**
+   * Reattach `sessionId` when it is one of Typwriter's own conversations; anything else (an Orca
+   * chat id, an unknown or forgotten id, or no id) starts a fresh draft for `cwd`.
+   */
   async createSession({ cwd, sessionId } = {}) {
     const map = await this.#loadSessions();
     const sel = await this.getCurrentSelection();
@@ -874,30 +888,14 @@ export class OrcaSessionManager {
       .replace(/\\/g, '/')
       .replace(/\/+$/, '');
 
-    if (sessionId) {
-      if (map[sessionId]) {
-        return { sessionId, agentPreset: map[sessionId].agent || sel.provider || 'claude' };
-      }
-      // If sessionId is an existing Orca session ID, register it locally with cwd
-      map[sessionId] = {
-        sessionId,
-        orcaSessionId: sessionId,
-        cwd: cleanCwd,
-        agent: sel.provider || 'claude',
-        model: sel.model,
-        reasoningEffort: sel.reasoningEffort,
-        title: null,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        blank: false
-      };
-      await this.#saveSessions();
-      return { sessionId, agentPreset: map[sessionId].agent };
+    if (sessionId && isTypwriterEntry(map[sessionId])) {
+      return { sessionId, agentPreset: map[sessionId].agent || sel.provider || 'claude' };
     }
 
     const draftId = `draft-${randomUUID()}`;
     map[draftId] = {
       sessionId: draftId,
+      origin: 'typwriter',
       orcaSessionId: null,
       cwd: cleanCwd,
       agent: sel.provider || 'claude',
@@ -912,12 +910,17 @@ export class OrcaSessionManager {
     return { sessionId: draftId, agentPreset: map[draftId].agent };
   }
 
+  /**
+   * The stored conversation for `sessionId`. An id Typwriter does not know is never read as an Orca
+   * chat: it behaves as an empty draft, and its first prompt launches a new conversation.
+   */
   async #resolveSessionEntry(sessionId) {
     const map = await this.#loadSessions();
     if (map[sessionId]) return map[sessionId];
     return {
       sessionId,
-      orcaSessionId: sessionId.startsWith('draft-') ? null : sessionId,
+      origin: 'typwriter',
+      orcaSessionId: null,
       cwd: '',
       agent: (await this.getCurrentSelection()).provider || 'claude',
       model: null,
@@ -955,11 +958,20 @@ export class OrcaSessionManager {
     const entry = await this.#resolveSessionEntry(sessionId);
     const sel = await this.getCurrentSelection();
     const agent = entry.agent || sel.provider || 'claude';
-    const model = entry.model ?? sel.model;
-    const effort = entry.reasoningEffort ?? sel.reasoningEffort;
+    // The saved model belongs to the saved agent: a draft made under another agent must not borrow
+    // it (`--agent claude --model <a Gemini id>`), so it launches with its own agent's default.
+    const inherits = agent === sel.provider;
+    const model = entry.model ?? (inherits ? sel.model : null);
+    const effort = model ? (entry.reasoningEffort ?? (inherits ? sel.reasoningEffort : null)) : null;
 
     entry.blank = false;
     entry.updatedAt = Date.now();
+    if (!entry.orcaSessionId) {
+      // What the conversation launches with is what it keeps: record it for the model switcher.
+      entry.agent = agent;
+      entry.model = model ?? null;
+      entry.reasoningEffort = effort ?? null;
+    }
     if (!entry.title) {
       entry.title = readableTitle(body);
       this.#pushEvent(sessionId, { type: 'session/title', data: { title: entry.title } });

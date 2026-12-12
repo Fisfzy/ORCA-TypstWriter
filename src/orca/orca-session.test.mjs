@@ -219,10 +219,17 @@ test('OrcaSessionManager handles lazy launch, worktree identity matching, follow
     assert.ok(sendCall);
     assert.equal(sendCall[2], 'orca_session_id:orca-launched-1');
 
-    // Listed sessions normalize path & merge existing Orca chats
+    // Listed sessions normalize the path and carry what each conversation runs; Orca's own chats in
+    // the same workspace (orca-real-9) never appear in Typwriter
     const listed = await mgr.listSessions();
-    assert.ok(listed.items.some((i) => i.sessionId === created.sessionId && i.cwd === 'C:/Papers/Thesis'));
-    assert.ok(listed.items.some((i) => i.sessionId === 'orca-real-9' && normPath(i.cwd) === normPath('C:/Papers/Thesis')));
+    const mine = listed.items.find((i) => i.sessionId === created.sessionId);
+    assert.equal(mine?.cwd, 'C:/Papers/Thesis');
+    assert.equal(mine.agent, 'codex');
+    assert.equal(mine.model, 'codex-pro');
+    assert.equal(mine.reasoningEffort, 'high');
+    assert.equal(mine.launched, true);
+    assert.ok(!listed.items.some((i) => i.sessionId === 'orca-real-9'));
+    assert.equal(listed.items.length, 1);
 
     // Cancel & close cleanly with no dangling SSE or timers
     await mgr.cancel({ sessionId: created.sessionId });
@@ -709,18 +716,27 @@ test('selectModel switches agent on a live session through a fresh draft and lea
     assert.ok(explicit.nextSessionId.startsWith('draft-'));
     assert.deepEqual((await store.getSettings()).orcaAgentSelection, explicit.selected);
 
-    // Back to the live session's own agent: no new draft, and only model/effort change on the entry.
+    // Back to the live session's own agent: no new draft, and the launched conversation keeps the
+    // model it started with (agent default here) while the choice is saved for new conversations.
     // An explicit effort keeps the agent's default model.
+    const launchedWith = { provider: 'claude', model: null, reasoningEffort: null };
     const effortOnly = await mgr.selectModel({ sessionId: created.sessionId, provider: 'claude', reasoningEffort: 'high' });
-    assert.deepEqual(effortOnly, { selected: { provider: 'claude', model: 'claude-fast', reasoningEffort: 'high' } });
-    assert.deepEqual(await mgr.selectModel({ sessionId: created.sessionId, provider: 'claude', model: 'claude-big', reasoningEffort: 'high' }), {
-      selected: { provider: 'claude', model: 'claude-big', reasoningEffort: 'high' }
+    assert.deepEqual(effortOnly, {
+      selected: { provider: 'claude', model: 'claude-fast', reasoningEffort: 'high' },
+      keptLiveSession: true,
+      sessionModel: launchedWith
     });
+    assert.deepEqual(await mgr.selectModel({ sessionId: created.sessionId, provider: 'claude', model: 'claude-big', reasoningEffort: 'high' }), {
+      selected: { provider: 'claude', model: 'claude-big', reasoningEffort: 'high' },
+      keptLiveSession: true,
+      sessionModel: launchedWith
+    });
+    assert.deepEqual((await store.getSettings()).orcaAgentSelection, { provider: 'claude', model: 'claude-big', reasoningEffort: 'high' });
     map = await readJson(sessionsFile);
     assert.equal(Object.keys(map).length, 3);
     assert.equal(map[created.sessionId].agent, 'claude');
-    assert.equal(map[created.sessionId].model, 'claude-big');
-    assert.equal(map[created.sessionId].reasoningEffort, 'high');
+    assert.equal(map[created.sessionId].model, null);
+    assert.equal(map[created.sessionId].reasoningEffort, null);
 
     // A draft that has not launched yet simply takes the new agent
     const draft = await mgr.createSession({ cwd: 'C:\\Papers\\Thesis' });
@@ -767,6 +783,122 @@ test('selectModel switches agent on a live session through a fresh draft and lea
     await store.setSettings({ orcaAgentSelection: claudeBig });
     assert.deepEqual(await cold.selectModel({ provider: 'pi' }), { selected: { provider: 'pi', model: null, reasoningEffort: null } });
     await cold.close();
+    await mgr.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Typwriter lists and reattaches only its own conversations, and a draft never borrows another agent's model", async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'typwriter-orca-own-'));
+  try {
+    const store = new Store(dir);
+    const sessionsFile = join(dir, 'orca-sessions.json');
+    const week = 7 * 24 * 60 * 60_000;
+    // An older build adopted an Orca chat (keyed by its Orca id, no origin) and left a blank draft behind
+    await writeFile(
+      sessionsFile,
+      JSON.stringify({
+        'orca-adopted-1': {
+          sessionId: 'orca-adopted-1',
+          orcaSessionId: 'orca-adopted-1',
+          cwd: 'C:/Papers/Thesis',
+          agent: 'antigravity',
+          model: 'gemini-x',
+          reasoningEffort: 'medium',
+          createdAt: 1,
+          updatedAt: 1,
+          blank: false
+        },
+        'draft-stale': {
+          sessionId: 'draft-stale',
+          orcaSessionId: null,
+          cwd: 'C:/Papers/Thesis',
+          agent: 'claude',
+          model: null,
+          reasoningEffort: null,
+          createdAt: Date.now() - week - 60_000,
+          updatedAt: Date.now() - week - 60_000,
+          blank: true
+        }
+      }),
+      'utf8'
+    );
+    let launches = 0;
+    const cli = fakeCli({
+      'agent installed': () => ({
+        ok: true,
+        result: { agents: [{ id: 'claude', name: 'Claude', default: true }, { id: 'antigravity', name: 'Antigravity' }] }
+      }),
+      'agent models': () => ({ ok: true, result: { models: [] } }),
+      'worktree ps': () => ({ ok: true, result: { worktrees: [] } }),
+      'agent list': () => ({
+        ok: true,
+        result: {
+          agents: [
+            { orcaSessionId: 'orca-native-7', kind: 'chat', agent: 'codex', worktreeId: 'w1', title: 'Native chat', updatedAt: Date.now() },
+            { orcaSessionId: 'orca-launch-1', kind: 'chat', agent: 'claude', title: 'Orca title', updatedAt: 9e12 }
+          ]
+        }
+      }),
+      'agent launch': () => ({ ok: true, result: { orcaSessionId: `orca-launch-${++launches}` } }),
+      'agent read': () => ({ ok: true, result: { state: 'done', entries: [] } })
+    });
+    const mgr = new OrcaSessionManager({ store, cli, pollIntervalMs: 5 });
+
+    // Neither Orca's own chats nor the adopted legacy entry are listed; the week-old blank draft goes
+    let listed = await mgr.listSessions();
+    assert.deepEqual(listed.items, []);
+    let map = await readJson(sessionsFile);
+    assert.ok(!('draft-stale' in map));
+    assert.ok('orca-adopted-1' in map); // kept on disk, never shown
+
+    // Reattaching an Orca chat id, or the adopted entry, starts a fresh Typwriter draft instead
+    const fromNative = await mgr.createSession({ cwd: 'C:\\Papers\\Thesis', sessionId: 'orca-native-7' });
+    const fromAdopted = await mgr.createSession({ cwd: 'C:\\Papers\\Thesis', sessionId: 'orca-adopted-1' });
+    assert.ok(fromNative.sessionId.startsWith('draft-'));
+    assert.ok(fromAdopted.sessionId.startsWith('draft-'));
+    map = await readJson(sessionsFile);
+    assert.equal(map[fromNative.sessionId].origin, 'typwriter');
+    assert.ok(!('orca-native-7' in map));
+    // An id Typwriter does not know is never read as an Orca chat
+    assert.deepEqual(await mgr.page({ sessionId: 'orca-native-7' }), { records: [], hasMore: false });
+    assert.equal(callsFor(cli, 'read').length, 0);
+
+    // fromNative was made under claude with no model; the saved selection then moves to antigravity
+    await mgr.selectModel({ provider: 'antigravity', model: 'gemini-x', reasoningEffort: 'medium' });
+    await mgr.prompt({
+      sessionId: fromNative.sessionId,
+      text: '[AG-EDIT] file:///C:/Papers/Thesis/main.typ#L1:2\n[意图] tighten',
+      requestId: 'r1'
+    });
+    let launch = callsFor(cli, 'launch').at(-1);
+    assert.equal(launch[launch.indexOf('--agent') + 1], 'claude');
+    assert.ok(!launch.includes('--model'), 'a claude draft must not launch with a Gemini model id');
+    assert.ok(!launch.includes('--effort'));
+
+    // A draft of the saved agent takes the saved model; each records what it launched with
+    const same = await mgr.createSession({ cwd: 'C:\\Papers\\Thesis' });
+    await mgr.prompt({ sessionId: same.sessionId, text: 'Check intro', requestId: 'r2' });
+    launch = callsFor(cli, 'launch').at(-1);
+    assert.equal(launch[launch.indexOf('--agent') + 1], 'antigravity');
+    assert.equal(launch[launch.indexOf('--model') + 1], 'gemini-x');
+    assert.equal(launch[launch.indexOf('--effort') + 1], 'medium');
+    map = await readJson(sessionsFile);
+    const ran = (id) => [map[id].agent, map[id].model, map[id].reasoningEffort];
+    assert.deepEqual(ran(fromNative.sessionId), ['claude', null, null]);
+    assert.deepEqual(ran(same.sessionId), ['antigravity', 'gemini-x', 'medium']);
+
+    // Only Typwriter's three conversations list; Orca's time reaches the one Typwriter launched
+    listed = await mgr.listSessions();
+    assert.deepEqual(
+      listed.items.map((i) => i.sessionId).sort(),
+      [fromNative.sessionId, fromAdopted.sessionId, same.sessionId].sort()
+    );
+    const native = listed.items.find((i) => i.sessionId === fromNative.sessionId);
+    assert.equal(native.updatedAt, 9e12);
+    assert.equal(native.launched, true);
+    assert.equal(listed.items.find((i) => i.sessionId === fromAdopted.sessionId).launched, false);
     await mgr.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -9,7 +9,6 @@
  * upstream provenance in UPSTREAM.json for reproducible builds.
  */
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { copyFile, cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -52,17 +51,18 @@ async function sha256(file) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
-function gitHead(repoDir) {
-  try {
-    return execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  } catch {
-    return null;
-  }
-}
-
 async function main() {
   if (!existsSync(DSH_ROOT)) {
     throw new Error(`DSH upstream not found at ${DSH_ROOT}. Set DSH_TYPWRITER_DIR to override.`);
+  }
+  // The commit app/ was built from. It cannot be read off any checkout here: ../dsh-typwriter is not a
+  // repository, and ../../publish (which older versions of this script read) is not where app/ comes from.
+  const upstreamCommit = String(process.env.DSH_UPSTREAM_COMMIT || '').trim();
+  if (!/^[0-9a-f]{40}$/.test(upstreamCommit)) {
+    throw new Error(
+      'Set DSH_UPSTREAM_COMMIT to the full dsh-typwriter commit ../dsh-typwriter/app was built from ' +
+        '(see UPSTREAM.json reproduceSteps for the build).'
+    );
   }
 
   // 1. Built Typwriter SPA (pruned, ~23 MB)
@@ -107,14 +107,14 @@ async function main() {
   const wasmFile = assetFiles.find((f) => /^texpile_typst_syntax_wasm_bg-.*\.wasm$/.test(f));
   const provenance = {
     upstreamRepository: 'https://github.com/Fisfzy/dsh-typwriter',
-    upstreamCommit: gitHead(PUBLISH_ROOT),
+    upstreamCommit,
     syncedAt: new Date().toISOString(),
     reproduceSteps: [
-      'git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter',
+      `git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter && git checkout ${upstreamCommit}`,
       'pnpm install --frozen-lockfile',
-      'pnpm --filter @texpile/editor build',
-      'node plugin/dsh-typwriter/scripts/prune-app.mjs apps/texpile-editor/build',
-      'Copy apps/texpile-editor/build/* into plugin/typwriter-orca/app/'
+      'cd apps/texpile-editor && npx vite build --base /typwriter/app/   (in Git Bash on Windows, export MSYS_NO_PATHCONV=1 first so the base path is not rewritten)',
+      'node ../../plugin/dsh-typwriter/scripts/prune-app.mjs dist',
+      'Copy apps/texpile-editor/dist/* into plugin/typwriter-orca/app/'
     ],
     artifacts: {
       'app/index.html': await sha256(join(ORCA_ROOT, 'app', 'index.html')),
