@@ -1,0 +1,1 @@
+function e(){return globalThis.__TYPWRITER_ACTIVE_AGENT_NAME__||`Orca Agent`}function t(e){globalThis.__TYPWRITER_AGENT_SESSION__=e}function n(e,t){globalThis.__TYPWRITER_ACTIVE_AGENT_NAME__=e;try{window.dispatchEvent(new CustomEvent(`typwriter:agent-selected`,{detail:t}))}catch{}}export{e as n,t as r,n as t};

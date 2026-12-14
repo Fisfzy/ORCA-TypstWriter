@@ -30,7 +30,7 @@ const FALLBACK_AGENTS = [
 
 const PERSONA_MAX_CHARS = 4000;
 const PRESET_SKILLS_MAX = 20;
-const AGENT_EDIT_NOTE =
+export const AGENT_EDIT_NOTE =
   '\n\n[Orca Edit Note] If your edit tool requires reading the file first, read only the cited line range and keep your edit strictly within those bounds.';
 
 // Turn-level `.typ` snapshot (diff summary + revert)
@@ -213,12 +213,12 @@ function resolveDefaultSelection(current, groups) {
   return resolved;
 }
 
-function paperDirectoryNote(cwd) {
+export function paperDirectoryNote(cwd) {
   return `[Typwriter Paper Directory: ${cwd}]\nPlease operate on files inside this directory.`;
 }
 
 /** `[Typwriter Assistant Preset]` preamble from the persona / preferred-skills settings, or `''`. */
-function presetHeader(settings) {
+export function presetHeader(settings) {
   const persona = typeof settings.agentPersona === 'string' ? settings.agentPersona.trim().slice(0, PERSONA_MAX_CHARS) : '';
   const raw = settings.agentPresetSkills;
   const listed = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[,，\n]/) : [];
@@ -395,7 +395,7 @@ function fileDiff(path, status, oldText, newText) {
  * Symlinks are never followed. `complete` is false when a cap or a read error left a `.typ` file
  * out, i.e. when "not in `files`" does not prove "does not exist".
  */
-async function scanTypFiles(cwd) {
+export async function scanTypFiles(cwd) {
   const files = new Map();
   let complete = true;
   if (typeof cwd !== 'string' || !cwd.trim() || !existsSync(cwd)) return { files, complete };
@@ -469,6 +469,64 @@ export function diffTypFiles(before, after, { created = true } = {}) {
     }
   }
   return files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
+ * `.typ` changes under `snap.cwd` since `snap` (`{ cwd, before, complete }` from `scanTypFiles`).
+ * `partial` is set when not every file was tracked.
+ */
+export async function diffSnapshot(snap) {
+  const scan = await scanTypFiles(snap.cwd);
+  const root = resolve(snap.cwd);
+  const tracked = new Map();
+  let partial = !snap.complete || !scan.complete;
+  for (const [rel, text] of snap.before) {
+    if (scan.files.has(rel) || !existsSync(resolve(root, rel))) tracked.set(rel, text);
+    else partial = true; // still on disk but outside the scan caps: its changes cannot be judged
+  }
+  // Only a complete "before" scan proves an unseen file is new. Otherwise reverting could delete a paper file.
+  const files = diffTypFiles(tracked, scan.files, { created: snap.complete });
+  return { files, partial };
+}
+
+/**
+ * Put the `.typ` files under `snap.cwd` back the way `snap` saw them: rewritten and deleted files are
+ * restored, files created since are removed. Every path is checked to stay inside `snap.cwd` before
+ * anything is written. Resolves `{ ok, restored }` or `{ ok: false, error }`.
+ */
+export async function restoreSnapshot(snap) {
+  const root = resolve(snap.cwd);
+  const inside = root.endsWith(sep) ? root : `${root}${sep}`;
+  const target = (rel) => {
+    const abs = resolve(root, rel);
+    return abs.startsWith(inside) ? abs : null;
+  };
+  try {
+    const { files } = await diffSnapshot(snap);
+    // Validate every path before touching the disk, so a bad one leaves the paper as it is.
+    if (files.some((f) => !target(f.path))) {
+      return { ok: false, error: 'Snapshot contains a path outside the paper directory' };
+    }
+    const restored = [];
+    for (const f of files) {
+      const abs = target(f.path);
+      if (f.status === 'created') {
+        await rm(abs, { force: true });
+      } else {
+        await mkdir(dirname(abs), { recursive: true });
+        await writeFile(abs, snap.before.get(f.path), 'utf8');
+      }
+      restored.push(f.path);
+    }
+    return { ok: true, restored };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+/** Of several workspaces opened on one folder, the folder's own one (not an extra `::workspace:` instance). */
+function preferFolderWorkspace(candidates) {
+  return candidates.find((w) => !String(w?.worktreeId || '').includes('::workspace:')) || candidates[0] || null;
 }
 
 export class OrcaSessionManager {
@@ -586,10 +644,15 @@ export class OrcaSessionManager {
   }
 
   /**
-   * Best `--worktree` selector for a paper directory.
+   * Best `--worktree` selector for a paper directory: the workspace opened on that folder (its own
+   * one when the folder is open in several), else the longest workspace containing it.
    * `isSubfolder` is true when `cwd` sits inside the matched worktree rather than being it, in which
    * case the prompt still has to name the paper directory.
    */
+  async findWorkspaceSelector(cwd) {
+    return this.#findWorktreeSelector(cwd);
+  }
+
   async #findWorktreeSelector(cwd) {
     const none = { selector: null, isSubfolder: false };
     if (typeof cwd !== 'string' || !cwd) return none;
@@ -604,20 +667,21 @@ export class OrcaSessionManager {
             : null;
 
     const list = await this.#getWorktrees();
-    const exact = list.find((w) => normPath(w?.path) === target);
+    const exact = preferFolderWorkspace(list.filter((w) => normPath(w?.path) === target));
     const exactSelector = exact ? pickSelector(exact) : null;
     if (exactSelector) return { selector: exactSelector, isSubfolder: false };
 
     // Longest listed ancestor: the paper folder inside a repo worktree.
-    let ancestor = null;
     let ancestorDepth = 0;
+    let ancestors = [];
     for (const w of list) {
       const p = normPath(w?.path);
-      if (p && target.startsWith(`${p}/`) && p.length > ancestorDepth) {
-        ancestor = w;
-        ancestorDepth = p.length;
-      }
+      if (!p || !target.startsWith(`${p}/`) || p.length < ancestorDepth) continue;
+      if (p.length > ancestorDepth) ancestors = [];
+      ancestors.push(w);
+      ancestorDepth = p.length;
     }
+    const ancestor = preferFolderWorkspace(ancestors);
     const ancestorSelector = ancestor ? pickSelector(ancestor) : null;
     if (ancestorSelector) return { selector: ancestorSelector, isSubfolder: true };
 
@@ -1232,17 +1296,7 @@ export class OrcaSessionManager {
 
   /** `.typ` changes since `snap`. `partial` is set when not every file was tracked. */
   async #diffSince(snap) {
-    const scan = await scanTypFiles(snap.cwd);
-    const root = resolve(snap.cwd);
-    const tracked = new Map();
-    let partial = !snap.complete || !scan.complete;
-    for (const [rel, text] of snap.before) {
-      if (scan.files.has(rel) || !existsSync(resolve(root, rel))) tracked.set(rel, text);
-      else partial = true; // still on disk but outside the scan caps: its changes cannot be judged
-    }
-    // Only a complete "before" scan proves an unseen file is new. Otherwise reverting could delete a paper file.
-    const files = diffTypFiles(tracked, scan.files, { created: snap.complete });
-    return { files, partial };
+    return diffSnapshot(snap);
   }
 
   /** Diff of the last finished turn of `sessionId`, or `null` when it changed no `.typ` file. */
@@ -1262,36 +1316,53 @@ export class OrcaSessionManager {
     if (this.activeTurns.has(sessionId)) {
       return { ok: false, error: 'Cannot revert while the agent is still working on this turn' };
     }
-    // Snapshot paths are relative and generated by us; still refuse anything resolving outside the paper directory.
-    const root = resolve(snap.cwd);
-    const inside = root.endsWith(sep) ? root : `${root}${sep}`;
-    const target = (rel) => {
-      const abs = resolve(root, rel);
-      return abs.startsWith(inside) ? abs : null;
-    };
-    try {
-      const { files } = await this.#diffSince(snap);
-      // Validate every path before touching the disk, so a bad one leaves the paper as it is.
-      if (files.some((f) => !target(f.path))) {
-        return { ok: false, error: 'Snapshot contains a path outside the paper directory' };
-      }
-      const restored = [];
-      for (const f of files) {
-        const abs = target(f.path);
-        if (f.status === 'created') {
-          await rm(abs, { force: true });
-        } else {
-          await mkdir(dirname(abs), { recursive: true });
-          await writeFile(abs, snap.before.get(f.path), 'utf8');
-        }
-        restored.push(f.path);
-      }
+    const r = await restoreSnapshot(snap);
+    if (r.ok) {
       this.lastTurnDiff.delete(sessionId);
       this.turnSnapshots.delete(sessionId);
-      return { ok: true, restored };
-    } catch (err) {
-      return { ok: false, error: String(err?.message || err) };
     }
+    return r;
+  }
+
+  /**
+   * Rename one of Typwriter's conversations. A launched one is renamed in Orca too
+   * (`orca chat rename`), so its tab and Session History show the same name.
+   */
+  async renameSession({ sessionId, title } = {}) {
+    const name = String(title || '').trim().slice(0, 120);
+    if (!name) return { ok: false, error: 'Empty title' };
+    const map = await this.#loadSessions();
+    const entry = sessionId ? map[sessionId] : null;
+    if (!entry || !isTypwriterEntry(entry)) return { ok: false, error: 'Unknown conversation' };
+    entry.title = name;
+    await this.#saveSessions();
+    let orca = null;
+    if (entry.orcaSessionId) {
+      const r = await this.cli.runOrcaJson(['chat', 'rename', '--session', String(entry.orcaSessionId), '--name', name], { timeoutMs: 10_000 });
+      orca = r.ok ? true : r.error || false;
+    }
+    this.#pushEvent(sessionId, { type: 'session/title', data: { title: name } });
+    return { ok: true, title: name, renamedInOrca: orca === true, ...(orca && orca !== true ? { orcaError: orca } : {}) };
+  }
+
+  /**
+   * Drop a conversation from Typwriter's list. Orca has no way to delete a chat, so a launched one
+   * stays in Orca's own history; Typwriter just stops showing it.
+   */
+  async forgetSession({ sessionId } = {}) {
+    const map = await this.#loadSessions();
+    if (!sessionId || !map[sessionId]) return { ok: false, error: 'Unknown conversation' };
+    const turn = this.activeTurns.get(sessionId);
+    if (turn) {
+      turn.cancelled = true;
+      turn.abort?.abort();
+      this.activeTurns.delete(sessionId);
+    }
+    delete map[sessionId];
+    this.turnSnapshots.delete(sessionId);
+    this.lastTurnDiff.delete(sessionId);
+    await this.#saveSessions();
+    return { ok: true };
   }
 
   /** Where the session's live Orca agent is (`orca agent show`), for opening it in Orca's UI. */

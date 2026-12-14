@@ -1894,6 +1894,27 @@
       openInOrca: function (sessionId) {
         return sessionCall('openInOrca', { sessionId: sessionId });
       },
+      // 圈选修改：每次一个临时 Agent（论文文件夹的工作区里、按「AI 助手 › 圈选编辑」的模型启动），
+      // 轮询它的状态；确认保留或回退后宿主把它的终端关掉，这个 Agent 就彻底没了。
+      regionEdit: function (opts) {
+        return sessionCall('regionEdit', { cwd: opts && opts.cwd, text: opts && opts.text });
+      },
+      regionEditStatus: function (editId) {
+        return sessionCall('regionEditStatus', { editId: editId });
+      },
+      regionEditFinish: function (editId, keep) {
+        return sessionCall('regionEditFinish', { editId: editId, keep: keep !== false });
+      },
+      regionEditOpen: function (editId) {
+        return sessionCall('regionEditOpen', { editId: editId });
+      },
+      // 历史列表：重命名（已启动的对话在 Orca 里同步改名）、从列表移除（Orca 不能删对话，只是不再显示）
+      renameSession: function (sessionId, title) {
+        return sessionCall('renameSession', { sessionId: sessionId, title: title });
+      },
+      forgetSession: function (sessionId) {
+        return sessionCall('forgetSession', { sessionId: sessionId });
+      },
       follow: follow
     };
   })();

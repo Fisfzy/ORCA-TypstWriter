@@ -36,6 +36,7 @@ import { runOrcaJson } from './orca-cli.js';
 import * as orcaEnv from './orca-env.js';
 import { createOrcaDispatch } from './orca-rpc.js';
 import { OrcaSessionManager } from './orca-session.js';
+import { RegionEditManager } from './region-edit.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(HERE, '..', '..');
@@ -273,6 +274,8 @@ export class OrcaTypwriterHostServer {
     this.compiler = new TypstProjectCompiler({ binDir, logger: this.logger, store: this.store, getExtraDirs: toolDirs });
 
     this.orcaSession = new OrcaSessionManager({ store: this.store, logger: this.logger, cli });
+    // Selection edits run in throwaway terminal agents, closed once kept or reverted.
+    this.regionEdits = new RegionEditManager({ store: this.store, logger: this.logger, cli, sessions: this.orcaSession });
 
     const clearPendingLsp = () => {
       for (let i = this.pendingFrames.length - 1; i >= 0; i--) {
@@ -574,6 +577,12 @@ export class OrcaTypwriterHostServer {
         else if (action === 'turnDiff') value = typeof this.orcaSession.getLastTurnDiff === 'function' ? await this.orcaSession.getLastTurnDiff(body) : { ok: true, diff: null };
         else if (action === 'revertTurn') value = typeof this.orcaSession.revertLastTurn === 'function' ? await this.orcaSession.revertLastTurn(body) : { ok: false, error: 'revertTurn unavailable' };
         else if (action === 'openInOrca') value = typeof this.orcaSession.openInOrca === 'function' ? await this.orcaSession.openInOrca(body) : { ok: false, error: 'openInOrca unavailable' };
+        else if (action === 'regionEdit') value = await this.regionEdits.start(body);
+        else if (action === 'renameSession') value = await this.orcaSession.renameSession(body);
+        else if (action === 'forgetSession') value = await this.orcaSession.forgetSession(body);
+        else if (action === 'regionEditStatus') value = this.regionEdits.status(body);
+        else if (action === 'regionEditFinish') value = await this.regionEdits.finish(body);
+        else if (action === 'regionEditOpen') value = await this.regionEdits.open(body);
         else return sendJson(res, 404, { ok: false, error: `unknown session action: ${action}` });
         return sendJson(res, 200, { ok: true, value });
       } catch (e) {
@@ -807,6 +816,8 @@ export class OrcaTypwriterHostServer {
         // were dropped rather than kept for this one.
         this.stopped = false;
         this.orcaSession.reopen();
+        // Selection-edit agents a previous run left open are closed now (their changes stay).
+        this.regionEdits.cleanupLeftovers().catch(() => {});
         const msg = `[typwriter-orca] listening on http://127.0.0.1:${this.port}${BASE}/#/workspace`;
         this.logger.write(msg);
         this.onLog?.(msg);
@@ -997,6 +1008,7 @@ export class OrcaTypwriterHostServer {
     // Each one runs even when the one before it fails: a child that will not stop must not keep
     // the others alive.
     for (const [what, stop] of [
+      ['region edits', () => this.regionEdits.close()],
       ['orca sessions', () => this.orcaSession.close()],
       ['terminals', () => this.terminals.killAll()],
       ['lsp', () => this.lsp.stop()],

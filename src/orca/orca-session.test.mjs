@@ -905,6 +905,47 @@ test("Typwriter lists and reattaches only its own conversations, and a draft nev
   }
 });
 
+test('renaming a launched conversation renames it in Orca too, and forgetting drops it from the list only', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'typwriter-orca-rename-'));
+  try {
+    const store = new Store(dir);
+    const cli = fakeCli({
+      'agent installed': () => ({ ok: true, result: { agents: [{ id: 'claude', name: 'Claude', default: true }] } }),
+      'worktree ps': () => ({ ok: true, result: { worktrees: [] } }),
+      'agent launch': () => ({ ok: true, result: { orcaSessionId: 'orca-r-1' } }),
+      'agent read': () => ({ ok: true, result: { state: 'done', entries: [] } }),
+      'agent list': () => ({ ok: true, result: { agents: [] } }),
+      'chat rename': () => ({ ok: true, result: {} })
+    });
+    const mgr = new OrcaSessionManager({ store, cli, pollIntervalMs: 5 });
+    const draft = await mgr.createSession({ cwd: 'C:\\Papers\\Thesis' });
+    const launched = await mgr.createSession({ cwd: 'C:\\Papers\\Thesis' });
+    await mgr.prompt({ sessionId: launched.sessionId, text: 'Check intro', requestId: 'r1' });
+
+    // A draft is renamed locally only
+    assert.deepEqual(await mgr.renameSession({ sessionId: draft.sessionId, title: '  Methods  ' }), { ok: true, title: 'Methods', renamedInOrca: false });
+    assert.equal(callsFor(cli, 'rename').length, 0);
+    // A launched conversation is renamed in Orca as well
+    assert.deepEqual(await mgr.renameSession({ sessionId: launched.sessionId, title: 'Intro pass' }), { ok: true, title: 'Intro pass', renamedInOrca: true });
+    assert.deepEqual(cli.calls.find((c) => c[0] === 'chat'), ['chat', 'rename', '--session', 'orca-r-1', '--name', 'Intro pass']);
+    let listed = await mgr.listSessions();
+    assert.equal(listed.items.find((i) => i.sessionId === launched.sessionId).title, 'Intro pass');
+    assert.deepEqual(await mgr.renameSession({ sessionId: launched.sessionId, title: '   ' }), { ok: false, error: 'Empty title' });
+    assert.deepEqual(await mgr.renameSession({ sessionId: 'orca-native-1', title: 'x' }), { ok: false, error: 'Unknown conversation' });
+
+    // Forgetting removes it from Typwriter; nothing is asked of Orca
+    const before = cli.calls.length;
+    assert.deepEqual(await mgr.forgetSession({ sessionId: launched.sessionId }), { ok: true });
+    assert.equal(cli.calls.slice(before).filter((c) => c[0] !== 'agent' || c[1] !== 'read').length, 0);
+    listed = await mgr.listSessions();
+    assert.deepEqual(listed.items.map((i) => i.sessionId), [draft.sessionId]);
+    assert.deepEqual(await mgr.forgetSession({ sessionId: launched.sessionId }), { ok: false, error: 'Unknown conversation' });
+    await mgr.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- Launch: worktree matching, preset header, edit note ----
 
 test('launch uses the longest ancestor worktree for a subfolder and names the paper directory in the prompt', async () => {

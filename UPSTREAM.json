@@ -1,40 +1,18 @@
 {
   "upstreamRepository": "https://github.com/Fisfzy/dsh-typwriter",
-  "upstreamCommit": "e09ab865d5d4a6ec9e38098619532f555a5ab630",
-  "syncedAt": "2026-12-10T11:30:00.000Z",
-  "note": "Corrected in 1.8.6. Releases 1.7.8-1.8.5 named commit 24d1fd07 (tag plugin-v1.7.7) and left out --base; those steps build a different app. Rebuilding e09ab865 with the steps below reproduces every file of app/ as shipped in 1.8.0 byte for byte (639 files). The files listed in localPatches were then edited by hand in 1.8.1-1.8.4.",
+  "upstreamBranch": "typwriter-orca-1.9",
+  "upstreamCommit": "ca85bb744291c71826fe26fb46da42a88070c1e0",
+  "syncedAt": "2026-12-14T05:40:00.000Z",
+  "note": "Built from source at upstreamCommit with the steps below; app/ holds that build unchanged (no hand edits). The 1.8.1-1.8.4 hand edits of the built bundles now live in that source. Releases 1.7.8-1.8.5 named the wrong upstream commit; 1.8.6 corrected it.",
   "reproduceSteps": [
-    "git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter && git checkout e09ab865d5d4a6ec9e38098619532f555a5ab630",
+    "git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter && git checkout ca85bb744291c71826fe26fb46da42a88070c1e0",
     "pnpm install --frozen-lockfile",
     "cd apps/texpile-editor && npx vite build --base /typwriter/app/   (in Git Bash on Windows, export MSYS_NO_PATHCONV=1 first so the base path is not rewritten)",
     "node ../../plugin/dsh-typwriter/scripts/prune-app.mjs dist",
-    "Copy apps/texpile-editor/dist/* into plugin/typwriter-orca/app/, then apply localPatches"
-  ],
-  "localPatches": [
-    {
-      "file": "app/assets/agentSession.svelte-SVU8Kt6Z.js",
-      "asBuiltSha256": "63df1429c8ef690bf154971a41a102299b21ad3fba69db5c7a9d1e72384f011d",
-      "sha256": "feaba733d25f1902912fc407abc1767b99292efdd3ea0a26fe746591fff50feb",
-      "since": "1.8.2",
-      "summary": "Forward typwriter/turn-diff session events to the page, name the chat after the active Orca agent instead of DeepSeek Harness, and wait up to 5 minutes (was 3) for a turn to end."
-    },
-    {
-      "file": "app/assets/WorkspaceView-CpnAWLqZ.js",
-      "asBuiltSha256": "2d81501a8a689700338ef985ed91d1fea5d58120d2f9cbb69921a9e2105ae6e4",
-      "sha256": "107f0bb2d71273143f16bd34d9fdea9200ed346fd59df6867702eec99bed84a2",
-      "since": "1.8.2",
-      "summary": "Expose the agent session to the plugin shim, accept agent switches from the shim's agent picker, open the new chat the host starts after an agent switch on a live chat, and broadcast typwriter:agent-selected."
-    },
-    {
-      "file": "app/assets/PreferencesDialog-BOLvm8kP.js",
-      "asBuiltSha256": "47c930012f28412fdd814dbe204b6b559801fbbd95dd693fcf9640ac52fdbd5b",
-      "sha256": "c3d44fbd06d558a51bdc3b0524d368adf31535ad163913e73caa666082d3e557",
-      "since": "1.8.1",
-      "summary": "Drop settings that do not apply inside Orca: the Integrations and Startup tabs, the window transparency row and the DeepSeek Harness preset-plugin picker; the preset-skill picker reads Orca skills."
-    }
+    "Copy apps/texpile-editor/dist/* into plugin/typwriter-orca/app/"
   ],
   "artifacts": {
-    "app/index.html": "6ef63d9cb532b126f9e3c34508239e92b515cd739afb0a4c863ad7e6b34e0340",
+    "app/index.html": "e2caa7d5e36bb136c52fc381e48c8c76c04aaadf394b09b1d18e1bd15508186c",
     "app/assets/texpile_typst_syntax_wasm_bg-CvJdeJMF.wasm": "106d91c45be5abcaf167e0767b438dd790fe594d69f1c1451fdfe7dff9718bfa"
   }
 }

@@ -1,1 +1,0 @@
-export{t as latex,n as latexLanguage,r as latexPackageFile,i as latexPackageLanguage}from"./latexLanguage-DDYW6bPZ.js";
