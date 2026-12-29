@@ -301,6 +301,8 @@ export class OrcaTypwriterHostServer {
       getLocale: () => this.orcaLocale,
       getOrcaTypography: () => this.orcaTypography,
       getOrcaToolchainBinDir: () => this.orcaToolchainBinDir,
+      // Local History and saved templates live with the rest of the plugin's data
+      dataRoot: this.dataRoot,
       onToolchainDirChange: async (dir) => {
         this.setOrcaToolchainBinDir(dir);
         if (typeof this.onToolchainDirChange === 'function') {

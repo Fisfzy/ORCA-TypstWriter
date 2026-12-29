@@ -24,9 +24,13 @@
 //   - a repository's own config cannot make a mere status read start a program (core.fsmonitor is
 //     forced off), nor make a fetch use the command-running ext:: transport.
 //   - only a confinement violation throws (EACCES, as the fs:* handlers do); git failures resolve.
-import { execFile } from 'node:child_process';
+//   - a clone (gitClone) lands only in a folder inside an allowed root, from an address that passed
+//     isRemoteUrl, behind `--`, and the folder must be new or empty: nothing is downloaded to be
+//     refused. Its --progress output is read as it runs (spawnGit, the same settings as runGit), so
+//     the 32 MiB cap holds there too; cancelClone stops it and what it had downloaded goes.
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertInsideRoots } from '../host/fsops.js';
@@ -39,6 +43,9 @@ const WRITE_TIMEOUT_MS = 10 * 60_000;
 const NET_TIMEOUT_MS = 10 * 60_000;
 /** the automatic check for new versions asks nobody anything, so it gives up sooner */
 const QUIET_FETCH_TIMEOUT_MS = 3 * 60_000;
+/** a clone of a large repository over a slow link takes its time; past this it is stopped, and
+ *  what it had downloaded goes */
+const CLONE_TIMEOUT_MS = 30 * 60_000;
 /** how long an answer to "is this folder a repository" is reused: status polls often */
 const REPO_RECHECK_MS = 3000;
 /** Windows caps a command line at 32,767 characters */
@@ -145,6 +152,92 @@ function runGit(args, { cwd, timeoutMs = READ_TIMEOUT_MS, env = null, net = fals
 }
 
 const textOf = (r) => `${r.stdout || ''}\n${r.stderr || ''}`;
+
+/**
+ * One git process read as it runs, for a clone's --progress: the same argv, cwd, environment and
+ * 32 MiB cap as runGit, with every line of stderr handed to `onLine` as it arrives. `onSpawn` gets
+ * the child, so a cancel can stop it. Never rejects; settles like runGit, plus `cancelled`.
+ */
+function spawnGit(args, { cwd, timeoutMs = READ_TIMEOUT_MS, env = null, net = false, onLine = null, onSpawn = null } = {}) {
+  const argv = [...BASE_CONFIG, ...(net ? NET_CONFIG : []), ...args];
+  return new Promise((done) => {
+    const settle = (fields) =>
+      done({ ok: false, code: null, stdout: '', stderr: '', missing: false, timedOut: false, tooLarge: false, cancelled: false, error: null, timeoutMs, ...fields });
+    let child;
+    try {
+      child = spawn('git', argv, { cwd, windowsHide: true, env: gitEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      // argv git cannot even be given (a NUL byte, say)
+      return settle({ error: String(e?.message || e) });
+    }
+    let stopped = null;
+    // the cancel handle, in place before anyone can hold the child: what gitCancelClone reaches.
+    // Our end of the pipes goes too: a helper the clone started (a remote transport, an upload-pack)
+    // inherits them, and would hold `close` back until it is done, long after the clone is gone.
+    child.stop = (reason) => {
+      if (!stopped) stopped = reason;
+      child.kill();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    onSpawn?.(child);
+    let out = '';
+    let err = '';
+    let bytes = 0;
+    let pending = '';
+    const take = (isOut) => (chunk) => {
+      bytes += chunk.length;
+      if (bytes > MAX_BUFFER) {
+        if (stopped !== 'maxbuffer') {
+          stopped = 'maxbuffer';
+          child.kill();
+        }
+        return;
+      }
+      const text = chunk.toString('utf8');
+      if (isOut) {
+        out += text;
+        return;
+      }
+      err += text;
+      if (!onLine) return;
+      // git redraws a progress line with a bare carriage return: each redraw is a line of its own
+      pending += text;
+      const lines = pending.split(/\r\n|\r|\n/);
+      pending = lines.pop();
+      for (const line of lines) onLine(line);
+    };
+    child.stdout.on('data', take(true));
+    child.stderr.on('data', take(false));
+    const timer = setTimeout(() => {
+      if (stopped !== 'maxbuffer') stopped = 'timeout';
+      child.kill();
+    }, timeoutMs);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      // ENOENT is also what a cwd that vanished looks like; only a missing git counts
+      settle({
+        missing: e.code === 'ENOENT' && (!cwd || existsSync(cwd)),
+        error: String(e.message || e).split(/\r?\n/)[0]
+      });
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (pending && onLine) onLine(pending);
+      settle({
+        code: typeof code === 'number' ? code : null,
+        stdout: out,
+        stderr: err,
+        // a stop of ours is reported as a signal, so read the reason rather than the exit code
+        ok: code === 0 && !stopped,
+        timedOut: stopped === 'timeout',
+        tooLarge: stopped === 'maxbuffer',
+        cancelled: stopped === 'cancelled',
+        error: code === 0 || stopped ? null : (err.trim() || out.trim() || `git exited with code ${code}`).split(/\r?\n/)[0]
+      });
+    });
+  });
+}
 
 function messageOf(r) {
   if (r.timedOut) return `git did not finish within ${Math.max(1, Math.round(r.timeoutMs / 60000))} min and was stopped`;
@@ -376,6 +469,21 @@ export function parseRefs(raw) {
   return refs;
 }
 
+/**
+ * `git log -z --format=%x01%H --name-only`, for one file followed across renames: each version's
+ * hash and the name the file had in it, repo-relative (-z, so a name outside ASCII comes through as
+ * it is, not as git's quoted octal). A version that lists no name (a merge) is left out.
+ */
+export function parseFileNames(raw) {
+  const out = new Map();
+  let hash = '';
+  for (const token of String(raw ?? '').split('\0')) {
+    if (token.startsWith('\x01')) hash = token.slice(1).trim();
+    else if (hash && token.replace(/^\n/, '') && !out.has(hash)) out.set(hash, token.replace(/^\n/, ''));
+  }
+  return out;
+}
+
 /** an http(s) address without its user part, where a token can sit (https://<token>@host) */
 export function withoutSignIn(url) {
   return String(url ?? '').replace(/^(https?:\/\/)[^/]*@/i, '$1');
@@ -442,6 +550,45 @@ export function classifyPushError(message) {
   if (REJECTED_RE.test(text)) return 'rejected';
   if (NETWORK_RE.test(text)) return 'network';
   return 'other';
+}
+
+// A private repository asked for with the wrong account reads as missing on GitHub and GitLab, so
+// the message says to check both; checked after sign-in failures, which say so outright.
+const NOT_FOUND_RE = /repository not found|does not appear to be a git repository|returned error: 404|not found|does not exist/i;
+const CHECKOUT_FAILED_RE = /clone succeeded, but checkout failed/i;
+
+/**
+ * Why a clone did not happen. 'exists': the folder is already there and has something in it.
+ * 'not-found': nothing answers at that address, or not for this account. 'invalid': the address,
+ * folder or name cannot be used. The rest are classifyPushError's words for a remote that answered.
+ */
+export function classifyCloneError(message) {
+  const push = classifyPushError(message);
+  if (push === 'auth') return 'auth';
+  // a repository this account may not read looks, from outside, like one that is not there
+  if (push === 'forbidden') return 'not-found';
+  if (NOT_FOUND_RE.test(String(message ?? ''))) return 'not-found';
+  return push === 'network' ? 'network' : 'other';
+}
+
+/** the folder a clone lands in: a name, not a path. No separators, nothing Windows refuses, not . or .. */
+export function isFolderName(name) {
+  if (typeof name !== 'string') return false;
+  // eslint-disable-next-line no-control-regex
+  const refused = [...name].some((c) => c.charCodeAt(0) < 32 || c === '\x7f' || '/\\:*?"<>|'.includes(c));
+  return !!name && name === name.trim() && !refused && name !== '.' && name !== '..';
+}
+
+/**
+ * One line of `git clone --progress`, into the stage it names and how far along it is:
+ * "Receiving objects:  45% (90/200), 1.20 MiB | 3.40 MiB/s", "remote: Compressing objects:  50% (1/2)",
+ * "Checking out files: 100% (5/5), done.". Anything without a percentage ("Cloning into 'x'...",
+ * "remote: Enumerating objects: 5, done.") is null: it says nothing about how far along things are.
+ */
+export function parseCloneProgress(line) {
+  const m = /^(?:remote:\s*)?([A-Za-z][A-Za-z ]*?):\s+(\d{1,3})%\s+\(/.exec(String(line ?? ''));
+  if (!m) return null;
+  return { stage: m[1].trim(), percent: Math.max(0, Math.min(100, Number(m[2]))) };
 }
 
 const MARKER = /^<{7}\s|^={7}$|^>{7}\s|^\|{7}(\s|$)/;
@@ -592,6 +739,7 @@ export const GIT_CHANNELS = Object.freeze({
   'git:showAt': 'gitShowAt',
   'git:fileAt': 'gitFileAt',
   'git:log': 'gitLog',
+  'git:fileLog': 'gitFileLog',
   'git:changesIn': 'gitChangesIn',
   'git:changesSince': 'gitChangesSince',
   'git:init': 'gitInit',
@@ -609,8 +757,11 @@ export const GIT_CHANNELS = Object.freeze({
   'git:addRemote': 'gitAddRemote',
   'git:fetch': 'gitFetch',
   'git:fetchQuiet': 'gitFetchQuiet',
+  'git:push': 'gitPush',
   'git:sync': 'gitSync',
   'git:publish': 'gitPublish',
+  'git:clone': 'gitClone',
+  'git:cancelClone': 'gitCancelClone',
   'git:trustRepo': 'gitTrustRepo',
   'git:combine': 'gitCombine',
   'git:finishCombine': 'gitFinishCombine',
@@ -631,6 +782,13 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
 
   const git = async (args, opts = {}) => {
     const r = await runGit(args, { ...opts, env });
+    if (r.missing) gitMissing = true;
+    return r;
+  };
+
+  /** one git process read as it runs, with the same settings: a clone's --progress */
+  const gitStream = async (args, opts = {}) => {
+    const r = await spawnGit(args, { ...opts, env });
     if (r.missing) gitMissing = true;
     return r;
   };
@@ -1007,6 +1165,58 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     return { ok: true, entries: all.slice(0, want), hasMore: all.length > want };
   }
 
+  /**
+   * `path` on each version where the file was named other than `rel`, as the absolute path it had
+   * then (null when that was outside the open folder). A version git lists no name for (a merge)
+   * had the name of the version before it, so names are carried oldest to newest.
+   */
+  const namesThen = (entries, nameAt, rel, repo) => {
+    let then = rel;
+    return [...entries]
+      .reverse()
+      .map((e) => {
+        then = nameAt.get(e.hash) ?? then;
+        return then === rel ? e : { ...e, path: repo.fromGit(then) };
+      })
+      .reverse();
+  };
+
+  /**
+   * One file's versions, newest first, following it across renames (`git log --follow`): the
+   * Timeline's history of a file. Scoped to the folder like gitLog; one more than asked is read,
+   * which is how hasMore is known. A file git has never seen has no versions, which is not a failure.
+   */
+  async function gitFileLog(root, path, limit) {
+    const { folder, repo, done } = await folderRepo(root);
+    if (done) return done;
+    if (typeof path !== 'string' || !path.trim()) return { ok: false, error: 'Missing path' };
+    const abs = await confine(isAbsolute(path) ? path : resolve(folder, path));
+    const rel = repo.toGit(abs);
+    // outside the folder there is nothing to show for it; a version's path is repo-relative only inside
+    if (!rel) return { ok: true, entries: [], hasMore: false };
+    const want = clampInt(limit, 1, MAX_LOG, 50);
+    const max = `--max-count=${want + 1}`;
+    // --follow takes exactly one path, and the literal top-level magic is what keeps a name such
+    // as figure[1].typ meaning the file it names, whatever the cwd
+    const spec = ['--', topSpec(rel)];
+    const r = await git(['log', '--follow', max, `--format=${LOG_FORMAT}`, ...spec], { cwd: folder });
+    if (!r.ok) {
+      if (r.missing) return noGit();
+      // an unborn HEAD, or a file git has never seen: no versions, which is a valid empty history
+      if (/does not have any commits yet|unknown revision|bad revision|bad default revision/i.test(textOf(r))) {
+        return { ok: true, entries: [], hasMore: false };
+      }
+      return gitFailure(r);
+    }
+    const all = parseGitLog(r.stdout);
+    const entries = all.slice(0, want);
+    if (!entries.length) return { ok: true, entries, hasMore: false };
+    // --follow reaches back past renames, where the file had another name: each version carries the
+    // name it had then, or a comparison would look up a path that version never held
+    const names = await git(['log', '--follow', '-z', max, '--format=%x01%H', '--name-only', ...spec], { cwd: folder });
+    return { ok: true, entries: namesThen(entries, names.ok ? parseFileNames(names.stdout) : new Map(), rel, repo), hasMore: all.length > want };
+  }
+
   /** what differs from a version NOW (commit -> working tree): what restoring it would change */
   async function gitChangesSince(root, hash) {
     const folder = await confineDir(root);
@@ -1359,6 +1569,23 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     return r.ok ? { ok: true, remote } : netFailure(r, remote);
   }
 
+  /**
+   * Send this branch's versions to the upstream it already tracks (Upload). Push only: it never
+   * fetches, merges or rebases, so it cannot rewrite anyone's files; a remote that has moved on is
+   * reported and left alone ('rejected'), and taking its versions in is Sync's job. Never forced.
+   */
+  async function gitPush(root) {
+    const { folder, done } = await folderRepo(root);
+    if (done) return done;
+    const { branch } = await currentBranch(folder);
+    // a detached HEAD, or a branch tracking nothing: nowhere to send it; giving it somewhere is gitPublish
+    if (!branch) return { ok: false, failure: 'no-upstream' };
+    const up = await upstreamOf(folder, branch);
+    if (!up) return { ok: false, failure: 'no-upstream' };
+    const r = await pushBranch(folder, up.remote, branch, up.ref);
+    return r.ok ? { ok: true, remote: up.remote } : netFailure(r, up.remote);
+  }
+
   /** check for new versions: fetch the remote this branch syncs with and say how far behind it is */
   const fetchUpstream = async (root, timeoutMs) => {
     const { folder, done } = await folderRepo(root);
@@ -1551,6 +1778,114 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     return removed.ok ? { ok: true } : gitFailure(removed);
   }
 
+  // ---- cloning ----
+
+  /** the clone running now, if any: gitCancelClone stops it through its child */
+  let clone = null;
+
+  /** a folder with something in it; one that is not there at all is what a clone wants */
+  const occupied = async (dir) => {
+    try {
+      return (await readdir(dir)).length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  /** a clone whose own files are there: git exits non-zero for a submodule it could not fetch, but
+   *  leaves the project checked out */
+  async function checkedOut(dir) {
+    const r = await git(['rev-parse', '--verify', '-q', 'HEAD'], { cwd: dir });
+    return r.ok && r.stdout.trim() !== '' && occupied(join(dir, '.git'));
+  }
+
+  /**
+   * `git clone` the address into `<parent>/<name>`, for someone who was sent a GitHub link rather
+   * than a zip. The parent is confined to an allowed root (EACCES outside one), so the new folder is
+   * inside it too; the folder must not exist yet, or be empty: git refuses anything else, and saying
+   * so first ('exists') means nothing is downloaded to be refused. `--progress` is read as it runs
+   * and each { stage, percent } goes to onProgress (the git:cloneProgress event).
+   *
+   * A failure leaves nothing behind. Except when the project itself arrived and only a submodule
+   * did not (a private one, most often): then it is opened, and the author told. `shallow` takes the
+   * newest version only, for a template whose history is left behind anyway.
+   */
+  async function gitClone(url, parent, name, opts, onProgress = null) {
+    // an address starting with '-' would be read as an option; ext:: and fd:: run commands rather than fetch
+    if (!isRemoteUrl(url) || !isFolderName(name)) {
+      return { ok: false, failure: 'invalid', error: 'That is not the address of a repository, or that name cannot be a folder' };
+    }
+    // a parent outside every allowed root throws EACCES, as every other root argument does
+    const folder = await confineDir(parent);
+    if (!folder) return { ok: false, failure: 'invalid', error: 'Not a folder' };
+    if (gitMissing) return noGit();
+    if (clone) return { ok: false, failure: 'busy', error: 'A clone is already running; stop it first' };
+    const shallow = !!opts && typeof opts === 'object' && opts.shallow === true;
+    const target = join(folder, name);
+    if (await occupied(target)) return { ok: false, failure: 'exists', path: target };
+    const depth = shallow ? ['--depth', '1', '--shallow-submodules'] : [];
+    const current = { child: null, cancelled: false };
+    clone = current;
+    // git redraws a line it finishes with the same percentage twice; one event per step is enough
+    let lastStep = null;
+    let r;
+    try {
+      // `--` so the address can never be read as an option; isRemoteUrl already refuses one that could
+      r = await gitStream(['clone', '--progress', '--recurse-submodules', ...depth, '--', url.trim(), target], {
+        cwd: folder,
+        timeoutMs: CLONE_TIMEOUT_MS,
+        net: true,
+        onSpawn: (child) => {
+          current.child = child;
+        },
+        onLine: (line) => {
+          const p = parseCloneProgress(line);
+          if (!p || !onProgress) return;
+          const step = `${p.stage}:${p.percent}`;
+          if (step === lastStep) return;
+          lastStep = step;
+          onProgress(p);
+        }
+      });
+    } finally {
+      clone = null;
+    }
+    if (r.missing) return noGit();
+    const gone = () => rm(target, { recursive: true, force: true }).catch(() => {});
+    // git removes the folder it made when it is stopped; a git that did not is helped, as the folder
+    // was empty to begin with (checked above) and nothing of a stopped clone is worth keeping
+    if (current.cancelled || r.cancelled) {
+      await gone();
+      return { ok: false, failure: 'cancelled', path: target };
+    }
+    if (r.ok) {
+      repoCache.clear();
+      return { ok: true, path: target };
+    }
+    const msg = messageOf(r);
+    // the history arrived but its files could not be written (a Git LFS download that failed, a
+    // name this system refuses): opened, every file would read as deleted, and saving a version
+    // would record that. The folder goes, so trying again starts clean
+    if (CHECKOUT_FAILED_RE.test(msg)) {
+      await gone();
+      return { ok: false, failure: 'checkout', error: msg, path: target };
+    }
+    if (await checkedOut(target)) {
+      repoCache.clear();
+      return { ok: true, path: target, submodules: msg };
+    }
+    if (await occupied(target)) await gone();
+    return { ok: false, failure: classifyCloneError(msg), error: msg, path: target };
+  }
+
+  /** stop the clone running; git removes what it had downloaded. Nothing running is not a failure. */
+  async function gitCancelClone() {
+    if (!clone) return { ok: true };
+    clone.cancelled = true;
+    clone.child?.stop('cancelled');
+    return { ok: true };
+  }
+
   // ---- trust ----
 
   /**
@@ -1591,6 +1926,7 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     gitShowAt,
     gitFileAt,
     gitLog,
+    gitFileLog,
     gitChangesIn,
     gitChangesSince,
     gitInit,
@@ -1608,8 +1944,11 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     gitAddRemote,
     gitFetch,
     gitFetchQuiet,
+    gitPush,
     gitSync,
     gitPublish,
+    gitClone,
+    gitCancelClone,
     gitTrustRepo,
     gitCombine,
     gitFinishCombine,

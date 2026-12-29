@@ -17,9 +17,11 @@ function pluginBinDir() {
 /** Windows 上可执行文件的扩展名（PATHEXT 里实际会用到的几种）；其它平台文件名就是命令名 */
 const EXTS = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
 
-/** 同一个目录的身份：Windows 上不分大小写（D:\Tools 与 d:\tools 是同一处） */
+/** 同一个目录的身份：Windows 与 macOS 的磁盘都不分大小写（D:\Tools 与 d:\tools、/Tools 与 /tools 是同一处），
+ *  与 orca-git.js 的 fold 一致——否则用户目录换个大小写写成托管目录，托管的那份就会被报成「用户自己提供的」 */
 function dirKey(dir) {
-  return process.platform === 'win32' ? resolve(dir).toLowerCase() : resolve(dir);
+  const key = resolve(dir);
+  return process.platform === 'win32' || process.platform === 'darwin' ? key.toLowerCase() : key;
 }
 
 /** 目录列表去重：空项丢弃，同一目录的几种写法只留最先出现的那个 */

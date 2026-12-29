@@ -18,6 +18,32 @@ import { join } from 'node:path';
 export const TINYMIST_VERSION = '0.15.12';
 export const TYPST_VERSION = '0.15.1';
 
+/**
+ * Which releases the digests below were taken from, written down separately from the versions so a
+ * bump of TINYMIST_VERSION / TYPST_VERSION that forgets the digests is caught by
+ * pinnedDigestMismatch() BEFORE anything is downloaded, instead of by a failed verification after
+ * the whole archive is in ("expected 5f77…, got c3e8…", which reads like a corrupt download).
+ */
+export const PINNED_SHA256_RELEASES = Object.freeze({ tinymist: '0.15.12', typst: '0.15.1' });
+
+/**
+ * Null when the digest table was taken from the release being installed; otherwise why it was not.
+ * Digests name one archive of one release: the macOS ARM64 tinymist archive is 5f773625… in
+ * v0.15.12 and c3e8673f… in v0.15.8, so a table cannot be right for both.
+ */
+export function pinnedDigestMismatch(
+  cli,
+  { releases = PINNED_SHA256_RELEASES, versions = { tinymist: TINYMIST_VERSION, typst: TYPST_VERSION } } = {}
+) {
+  const pinned = releases?.[cli];
+  const wanted = versions?.[cli];
+  if (typeof pinned !== 'string' || typeof wanted !== 'string') return `No pinned release recorded for ${cli}`;
+  if (pinned !== wanted) {
+    return `PINNED_SHA256 holds ${cli} ${pinned} digests but the installer wants ${wanted}: take the new release's digests (GitHub's own asset digests) before installing it`;
+  }
+  return null;
+}
+
 /** Pinned official GitHub Release SHA-256 checksums for every supported platform/arch. */
 export const PINNED_SHA256 = Object.freeze({
 	'tinymist-x86_64-pc-windows-msvc.zip': '7dfa68a764363bf825871c7d0ea302b6590a33b5b3ae43585e34d04296e987b1',
@@ -362,6 +388,10 @@ export class TinymistInstaller {
 		const signal = this.abort.signal;
 		let work = null;
 		try {
+			// the digest table must belong to the release about to be downloaded: said before a
+			// single byte is fetched, not after the whole archive has arrived and fails verification
+			const stale = pinnedDigestMismatch('tinymist');
+			if (stale) return this.#finish({ ok: false, reason: 'checksum', detail: stale });
 			await mkdir(this.binDir, { recursive: true });
 			work = await mkdtemp(join(tmpdir(), 'typwriter-tinymist-'));
 
@@ -378,6 +408,8 @@ export class TinymistInstaller {
 			// typst CLI：编译走终端里的 `typst compile`，缺了它只有预览能看、编译仍会失败。
 			// 属于尽力而为：失败只记日志，不让整次「安装 tinymist」失败。
 			try {
+				const staleTypst = pinnedDigestMismatch('typst');
+				if (staleTypst) throw Object.assign(new Error(staleTypst), { reason: 'checksum' });
 				const archive = typstArchiveFor(target);
 				const typst = await this.#asset(TYPST_REPO, TYPST_VERSION, archive, archive.ext);
 				if (typst) await this.#place(typst, target.typstExe, work, signal, true);

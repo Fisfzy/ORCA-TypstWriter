@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,17 +13,21 @@ import test from 'node:test';
 import {
   GIT_CHANNELS,
   capRows,
+  classifyCloneError,
   classifyPushError,
   collapseUntracked,
   createOrcaGit,
   gitRecheck,
   hasConflictMarkers,
   isBranchName,
+  isFolderName,
   isRemoteName,
   isRemoteUrl,
   isShowableRef,
   openOrcaDiff,
   parseBlockingFiles,
+  parseCloneProgress,
+  parseFileNames,
   parseStatusV2,
   unsafeRepoFrom
 } from './orca-git.js';
@@ -85,6 +89,23 @@ async function commitAll(s, message) {
 }
 
 const codes = (entries) => Object.fromEntries((entries ?? []).map((e) => [e.path, e.x + e.y]));
+
+/** a bare remote beside the sandbox, two commits on main: what a GitHub link stands in for */
+async function seedRemote(s) {
+  const bare = join(s.base, 'upstream.git');
+  s.sh(['init', '-q', '--bare', '-b', 'main', bare], s.base);
+  const seed = join(s.base, 'seed');
+  await mkdir(seed);
+  s.sh(['init', '-q', '-b', 'main', seed], s.base);
+  await s.write('main.typ', 'remote v1\n', seed);
+  await s.write('refs.bib', '@book{k}\n', seed);
+  s.sh(['add', '.'], seed);
+  s.sh(['-c', 'user.name=Ada', '-c', 'user.email=ada@example.com', 'commit', '-q', '-m', 'seed'], seed);
+  await s.write('main.typ', 'remote v2\n', seed);
+  s.sh(['-c', 'user.name=Ada', '-c', 'user.email=ada@example.com', 'commit', '-q', '-am', 'second'], seed);
+  s.sh(['push', '-q', bare, 'HEAD:refs/heads/main'], seed);
+  return bare;
+}
 
 test('gitInit, repo-local identity and status of untracked, staged, modified and Chinese-named files', needsGit, async (t) => {
   const s = await sandbox(t);
@@ -517,6 +538,270 @@ test('gitPublish, gitFetch, gitSync and the combine steps against a local bare r
   assert.deepEqual(await git.gitSwitch(root, 'main'), { ok: true, branch: 'main' });
 });
 
+test('gitPush uploads to the tracked upstream only: no-upstream, up to date, rejected, never forced', needsGit, async (t) => {
+  const s = await sandbox(t);
+  if (/\s/.test(s.base)) return t.skip('the temp folder path contains whitespace');
+  const { git, root } = s;
+  await initRepo(s);
+  const main = await s.write('main.typ', 'v1\n');
+  await commitAll(s, 'first');
+  const bare = join(s.base, 'upstream.git');
+  s.sh(['init', '-q', '--bare', '-b', 'main', bare], s.base);
+  assert.deepEqual(await git.gitAddRemote(root, 'origin', bare), { ok: true });
+  // a branch tracking nothing has nowhere to go: giving it somewhere is gitPublish
+  assert.deepEqual(await git.gitPush(root), { ok: false, failure: 'no-upstream' });
+  assert.deepEqual(await git.gitPublish(root, 'origin'), { ok: true, remote: 'origin' });
+  const atRemote = () => s.sh(['--git-dir', bare, 'log', '-1', '--format=%s', 'main']).trim();
+  assert.equal(atRemote(), 'first');
+  // nothing to send is not a failure
+  assert.deepEqual(await git.gitPush(root), { ok: true, remote: 'origin' });
+  await writeFile(main, 'v2\n', 'utf8');
+  await commitAll(s, 'second');
+  assert.deepEqual(await git.gitPush(root), { ok: true, remote: 'origin' });
+  assert.equal(atRemote(), 'second');
+
+  // a co-author uploads a version the branch does not have: reported and left alone, never forced over
+  const other = join(s.base, 'other');
+  s.sh(['clone', '-q', bare, other], s.base);
+  s.sh(['config', 'user.name', 'Bo'], other);
+  s.sh(['config', 'user.email', 'bo@example.com'], other);
+  await writeFile(join(other, 'main.typ'), 'theirs\n', 'utf8');
+  s.sh(['commit', '-q', '-am', 'theirs'], other);
+  s.sh(['push', '-q', 'origin', 'main'], other);
+  await writeFile(main, 'mine\n', 'utf8');
+  await commitAll(s, 'mine');
+  const rejected = await git.gitPush(root);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.failure, 'rejected');
+  assert.equal(rejected.remote, 'origin');
+  assert.equal(atRemote(), 'theirs');
+  assert.equal(await readFile(main, 'utf8'), 'mine\n');
+  // push never fetches: the branch has not moved, and knows nothing of theirs
+  assert.equal((await git.gitStatus(root)).behind, 0);
+
+  // a detached HEAD has nowhere to send
+  s.sh(['checkout', '-q', '--detach']);
+  assert.deepEqual(await git.gitPush(root), { ok: false, failure: 'no-upstream' });
+  assert.equal(s.sh(['--git-dir', bare, 'log', '-1', '--format=%s', 'main']).trim(), 'theirs');
+});
+
+test('gitFileLog follows a file across renames, naming the path each version had', needsGit, async (t) => {
+  const s = await sandbox(t);
+  const { git, root } = s;
+  assert.equal((await git.gitFileLog(root, join(root, 'x.typ'))).reason, 'not-a-repo');
+  await initRepo(s);
+  // an unborn HEAD: no versions, which is not a failure
+  assert.deepEqual(await git.gitFileLog(root, join(root, 'nope.typ')), { ok: true, entries: [], hasMore: false });
+
+  const old = await s.write('old[1].typ', 'v1\n');
+  const c1 = await commitAll(s, 'add old');
+  s.sh(['mv', 'old[1].typ', '章 节.typ']);
+  const c2 = await commitAll(s, 'rename');
+  const now = join(root, '章 节.typ');
+  await writeFile(now, 'v2\n', 'utf8');
+  const c3 = await commitAll(s, 'edit');
+  await s.write('other.typ', 'x\n');
+  await commitAll(s, 'other');
+
+  const log = await git.gitFileLog(root, now, 50);
+  assert.equal(log.ok, true);
+  assert.equal(log.hasMore, false);
+  // newest first, the unrelated commit absent, and the version before the rename carries its old path
+  assert.deepEqual(
+    log.entries.map((e) => [e.hash, e.subject, e.path ?? null]),
+    [
+      [c3, 'edit', null],
+      [c2, 'rename', null],
+      [c1, 'add old', old]
+    ]
+  );
+  assert.equal(log.entries[0].author, 'Ada');
+  // each version's content is reachable through the path it had then
+  assert.deepEqual(await git.gitShowAt(old, c1), { ok: true, hasHead: true, content: 'v1\n' });
+
+  // a path relative to the root, a page at a time, and hasMore
+  const page = await git.gitFileLog(root, '章 节.typ', 2);
+  assert.deepEqual(page.entries.map((e) => e.hash), [c3, c2]);
+  assert.equal(page.hasMore, true);
+  assert.equal((await git.gitFileLog(root, now, 1)).hasMore, true);
+  assert.equal((await git.gitFileLog(root, now, -5)).entries.length, 1);
+
+  // never seen by git, the folder itself, or an option-shaped name: no versions, and no option read
+  const fresh = await s.write('fresh.typ', 'x\n');
+  assert.deepEqual(await git.gitFileLog(root, fresh), { ok: true, entries: [], hasMore: false });
+  assert.deepEqual(await git.gitFileLog(root, root), { ok: true, entries: [], hasMore: false });
+  assert.deepEqual(await git.gitFileLog(root, '--output=pwned'), { ok: true, entries: [], hasMore: false });
+  assert.equal(existsSync(join(root, 'pwned')), false);
+  assert.deepEqual(await git.gitFileLog(root, null), { ok: false, error: 'Missing path' });
+  // outside every allowed root is a confinement violation, as for every root argument
+  await assert.rejects(git.gitFileLog(s.outside, 'x.typ'), { code: 'EACCES' });
+  await assert.rejects(git.gitFileLog(root, join(root, '..', 'outside', 'x.typ')), { code: 'EACCES' });
+  await assert.rejects(git.gitFileLog(s.outside, 'x.typ', 5), { code: 'EACCES' });
+});
+
+test('gitClone lands a repository inside the allowed root, reports progress, and refuses what it should', needsGit, async (t) => {
+  const s = await sandbox(t);
+  if (/\s/.test(s.base)) return t.skip('the temp folder path contains whitespace');
+  const { git, root } = s;
+  const bare = await seedRemote(s);
+  const parent = join(root, 'projects');
+  await mkdir(parent);
+  const url = `file://${bare}`;
+
+  // what cannot be used is refused before anything is downloaded
+  for (const [u, n] of [
+    ['--upload-pack=evil', 'x'],
+    ['ext::sh -c touch% pwned', 'x'],
+    ['fd::17', 'x'],
+    ['a b', 'x'],
+    ['', 'x'],
+    [url, ''],
+    [url, ' '],
+    [url, '.'],
+    [url, '..'],
+    [url, '../escape'],
+    [url, 'a/b'],
+    [url, 'a\\b'],
+    [url, 'a:b'],
+    [url, 'a|b'],
+    [url, ' con'],
+    [url, 'x\u0000y'],
+    [url, null],
+    [null, 'x']
+  ]) {
+    const r = await git.gitClone(u, parent, n);
+    assert.equal(r.failure, 'invalid', `${u} / ${JSON.stringify(n)}`);
+  }
+  // a parent that is not a folder; one outside every allowed root is a confinement violation
+  assert.equal((await git.gitClone(url, join(root, 'not-there'), 'x')).failure, 'invalid');
+  await assert.rejects(git.gitClone(url, s.outside, 'x'), { code: 'EACCES' });
+  await assert.rejects(git.gitClone(url, null, 'x'), { code: 'EACCES' });
+  assert.deepEqual(await readdir(parent), []);
+  assert.equal(existsSync(join(s.base, 'pwned')), false);
+
+  // a folder already there with something in it is named, and left as it is
+  const taken = join(parent, 'taken');
+  await s.write('main.typ', 'mine\n', taken);
+  const exists = await git.gitClone(url, parent, 'taken');
+  assert.equal(exists.ok, false);
+  assert.equal(exists.failure, 'exists');
+  assert.equal(exists.path, taken);
+  assert.equal(await readFile(join(taken, 'main.typ'), 'utf8'), 'mine\n');
+
+  // the clone itself, with how far along it is
+  const progress = [];
+  const r = await git.gitClone(url, parent, 'thesis', undefined, (p) => progress.push(p));
+  assert.deepEqual(r, { ok: true, path: join(parent, 'thesis') });
+  assert.equal(await readFile(join(r.path, 'main.typ'), 'utf8'), 'remote v2\n');
+  assert.equal(s.sh(['log', '-1', '--format=%s'], r.path).trim(), 'second');
+  assert.equal(s.sh(['rev-list', '--count', 'HEAD'], r.path).trim(), '2');
+  // the new folder is a repository the engine can read, inside the allowed root like its parent
+  const st = await git.gitStatus(r.path);
+  assert.equal(st.ok, true);
+  assert.equal(st.branch, 'main');
+  assert.equal(st.hasCommits, true);
+  assert.ok(progress.length > 0, 'progress was reported');
+  for (const p of progress) {
+    assert.match(p.stage, /^[A-Za-z]+( [A-Za-z]+)*$/);
+    assert.ok(Number.isInteger(p.percent) && p.percent >= 0 && p.percent <= 100, JSON.stringify(p));
+  }
+  assert.ok(progress.some((p) => p.stage === 'Receiving objects' && p.percent === 100), JSON.stringify(progress));
+  // git redraws a finished line with the same percentage twice: the window hears each step once
+  const steps = progress.map((p) => `${p.stage}:${p.percent}`);
+  assert.equal(new Set(steps).size, steps.length, JSON.stringify(progress));
+
+  // shallow: the newest version only, for a template whose history is left behind
+  const shallow = await git.gitClone(url, parent, 'shallow', { shallow: true });
+  assert.equal(shallow.ok, true);
+  assert.equal(s.sh(['rev-list', '--count', 'HEAD'], shallow.path).trim(), '1');
+  // an options argument that is not an object is not read
+  const plain = await git.gitClone(url, parent, 'plain', 'shallow');
+  assert.equal(plain.ok, true);
+  assert.equal(s.sh(['rev-list', '--count', 'HEAD'], plain.path).trim(), '2');
+
+  // nothing answers there: said so, and nothing is left behind
+  const missing = await git.gitClone(`file://${join(s.base, 'nope.git')}`, parent, 'x');
+  assert.equal(missing.ok, false);
+  assert.equal(missing.failure, 'not-found');
+  assert.equal(existsSync(join(parent, 'x')), false);
+  assert.deepEqual((await readdir(parent)).sort(), ['plain', 'shallow', 'taken', 'thesis']);
+  // nothing running: a cancel is not a failure
+  assert.deepEqual(await git.gitCancelClone(), { ok: true });
+});
+
+test('gitCancelClone stops a running clone and leaves nothing behind', needsGit, async (t) => {
+  const s = await sandbox(t);
+  if (/\s/.test(s.base)) return t.skip('the temp folder path contains whitespace');
+  const { git, root } = s;
+  const bare = await seedRemote(s);
+  // The remote takes its time packing: uploadpack.packObjectsHook stands in for a slow link. Git
+  // honours it from protected (global) config only, which is the sandbox's own isolated gitconfig,
+  // inherited by the clone's upload-pack child; a repository could never switch it on for itself.
+  await writeFile(s.gitconfig, '[uploadpack]\n\tpackObjectsHook = "sleep 15 && exec"\n');
+  const parent = join(root, 'projects');
+  await mkdir(parent);
+
+  const pending = git.gitClone(`file://${bare}`, parent, 'slow');
+  // let git start and reach the remote
+  await new Promise((wake) => setTimeout(wake, 400));
+  // one clone at a time: a second is refused, and nothing is made for it
+  const busy = await git.gitClone(`file://${bare}`, parent, 'second');
+  assert.equal(busy.ok, false);
+  assert.equal(busy.failure, 'busy');
+  const stoppedAt = Date.now();
+  assert.deepEqual(await git.gitCancelClone(), { ok: true });
+  const r = await pending;
+  // promptly: a helper that inherited the clone's pipes holds nothing back
+  assert.ok(Date.now() - stoppedAt < 10_000, 'the cancel waited for the remote');
+  assert.equal(r.ok, false);
+  assert.equal(r.failure, 'cancelled');
+  assert.equal(existsSync(join(parent, 'slow')), false);
+  assert.equal(existsSync(join(parent, 'second')), false);
+  assert.deepEqual(await readdir(parent), []);
+
+  // the engine is free again, and the same clone goes through once the remote answers at once
+  await writeFile(s.gitconfig, '');
+  const after = await git.gitClone(`file://${bare}`, parent, 'after');
+  assert.equal(after.ok, true);
+  assert.equal(await readFile(join(after.path, 'main.typ'), 'utf8'), 'remote v2\n');
+});
+
+test('clone helpers: progress lines, folder names, failure classes, per-version file names', () => {
+  assert.deepEqual(parseCloneProgress('Receiving objects:  45% (90/200), 1.20 MiB | 3.40 MiB/s'), { stage: 'Receiving objects', percent: 45 });
+  assert.deepEqual(parseCloneProgress('remote: Compressing objects:  50% (1/2)   '), { stage: 'Compressing objects', percent: 50 });
+  assert.deepEqual(parseCloneProgress('remote: Counting objects: 100% (5/5), done.'), { stage: 'Counting objects', percent: 100 });
+  assert.deepEqual(parseCloneProgress('Checking out files: 100% (5/5), done.'), { stage: 'Checking out files', percent: 100 });
+  assert.deepEqual(parseCloneProgress('Resolving deltas:   0% (0/3)'), { stage: 'Resolving deltas', percent: 0 });
+  assert.deepEqual(parseCloneProgress('Updating files: 100% (3/3), done.'), { stage: 'Updating files', percent: 100 });
+  for (const line of ["Cloning into 'x'...", 'remote: Enumerating objects: 5, done.', 'remote: Total 3 (delta 0), reused 0', 'warning: something', '', null, 42]) {
+    assert.equal(parseCloneProgress(line), null, String(line));
+  }
+
+  for (const ok of ['thesis', 'my-paper', '论文 2024', 'a.b', 'v1.2', 'a b c']) assert.equal(isFolderName(ok), true, ok);
+  for (const bad of ['', ' ', ' x', 'x ', '.', '..', 'a/b', 'a\\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'x\ny', 'x\u007f', 'x\u0000y', null, 42, {}]) {
+    assert.equal(isFolderName(bad), false, String(bad));
+  }
+
+  assert.equal(classifyCloneError('fatal: Authentication failed for https://x'), 'auth');
+  assert.equal(classifyCloneError("fatal: repository 'https://github.com/a/b.git/' not found"), 'not-found');
+  assert.equal(classifyCloneError('fatal: repository /x/y.git does not exist'), 'not-found');
+  // a private repository read with the wrong account looks, from outside, missing
+  assert.equal(classifyCloneError('remote: Permission to a/b.git denied to c. The requested URL returned error: 403'), 'not-found');
+  assert.equal(classifyCloneError('fatal: unable to access: Could not resolve host: github.com'), 'network');
+  // a clone only reads: the words for a refused upload (protected, rejected, secret) are not its failures
+  assert.equal(classifyCloneError('remote: error: GH013: Repository rule violations found'), 'other');
+  assert.equal(classifyCloneError('! [rejected] main -> main (fetch first)'), 'other');
+  assert.equal(classifyCloneError('something else'), 'other');
+
+  const names = parseFileNames('\x01aaa\0\nnew name.typ\0\x01bbb\0\nold[1].typ\0\x01ccc\0\n');
+  assert.equal(names.get('aaa'), 'new name.typ');
+  assert.equal(names.get('bbb'), 'old[1].typ');
+  // a merge lists no name
+  assert.equal(names.has('ccc'), false);
+  assert.equal(parseFileNames('').size, 0);
+  assert.equal(parseFileNames(null).size, 0);
+});
+
 test('a big folder of new files is one status row; gitTrustRepo leaves a trusted repository alone', needsGit, async (t) => {
   const s = await sandbox(t);
   const { git, root } = s;
@@ -718,6 +1003,44 @@ test('createOrcaDispatch routes git:*, orca:openDiff and orca:openSourceControl 
   assert.equal(typeof real.git.gitStatus, 'function');
   assert.equal((await real.call('git:status', [s.root])).ok, true);
   await assert.rejects(real.call('git:log', [s.outside, 5]), { code: 'EACCES' });
+
+  // git:clone gets the host's progress sink as a fifth argument the page never sends: every update
+  // the engine reports goes out as git:cloneProgress, the event onGitCloneProgress listens to
+  const emitted = [];
+  const withEmit = createOrcaDispatch({
+    store,
+    terminals: {},
+    lsp: {},
+    acp: {},
+    appDir: s.base,
+    binDir: s.base,
+    allowedRoots: () => [s.root],
+    orcaSession: { cli: fakeCli },
+    orcaEnv: {},
+    emit: (channel, payload) => emitted.push([channel, payload])
+  });
+  let given = null;
+  withEmit.git.gitClone = async (...args) => {
+    given = args;
+    args[4]?.({ stage: 'Receiving objects', percent: 50 });
+    return { ok: true, path: '/x' };
+  };
+  assert.deepEqual(await withEmit.call('git:clone', ['https://example.com/r.git', s.root, 'r', { shallow: true }]), { ok: true, path: '/x' });
+  assert.equal(given.length, 5);
+  assert.deepEqual(given.slice(0, 4), ['https://example.com/r.git', s.root, 'r', { shallow: true }]);
+  assert.equal(typeof given[4], 'function');
+  assert.deepEqual(emitted, [['git:cloneProgress', { stage: 'Receiving objects', percent: 50 }]]);
+  // without an emit (a host with no page listening) the clone still runs, reporting nowhere
+  const quiet = createOrcaDispatch({ store, terminals: {}, lsp: {}, acp: {}, appDir: s.base, binDir: s.base, allowedRoots: () => [s.root], orcaSession: { cli: fakeCli }, orcaEnv: {} });
+  let quietArgs = null;
+  quiet.git.gitClone = async (...args) => {
+    quietArgs = args;
+    return { ok: true };
+  };
+  assert.deepEqual(await quiet.call('git:clone', ['u', s.root, 'r']), { ok: true });
+  assert.equal(quietArgs.length, 5);
+  assert.equal(quietArgs[4], null);
+  assert.deepEqual(await quiet.call('git:cancelClone', []), { ok: true });
 });
 
 test('openOrcaDiff refuses relative paths and reports CLI failures without throwing', async () => {

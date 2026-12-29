@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 import { assertInsideRoots, createScopedFsOps } from '../host/fsops.js';
-import { PINNED_SHA256, verifyArchiveSha256 } from '../host/tinymist.js';
+import {
+  PINNED_SHA256,
+  PINNED_SHA256_RELEASES,
+  TINYMIST_VERSION,
+  TYPST_VERSION,
+  pinnedDigestMismatch,
+  targetFor,
+  typstArchiveFor,
+  verifyArchiveSha256
+} from '../host/tinymist.js';
 import { OrcaTypwriterHostServer } from './host-server.js';
 import { normalizeOrcaLocale } from './locale.js';
 
@@ -69,6 +78,93 @@ test('tinymist verifyArchiveSha256 accepts valid digest and deletes tampered arc
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// GitHub's own asset digests (the release asset `digest` field of api.github.com), fetched for the
+// audit. The macOS ARM64 tinymist archive is a different file in every release, which is the whole
+// point of pinning: one table cannot be right for two releases at once.
+const GITHUB_SHA256 = {
+  'v0.15.12': {
+    'tinymist-aarch64-apple-darwin.tar.gz': '5f77362580b0bfc8a31b47718dfe3f426ce854d59f04030ade398f1926167b06',
+    'tinymist-x86_64-apple-darwin.tar.gz': '557a9febd4320b190970ca37b8536e3789c853dcf4b435828c355b3fdb967e9d'
+  },
+  'v0.15.8': {
+    'tinymist-aarch64-apple-darwin.tar.gz': 'c3e8673fe4b7d8d21ad6d90e3c0684317191e1350758f7eaa02b5bde84339885'
+  }
+};
+const ARM64 = 'tinymist-aarch64-apple-darwin.tar.gz';
+
+test('the macOS ARM64 tinymist digest is pinned to the release actually installed, and to no other', () => {
+  // what is pinned is v0.15.12's archive: byte for byte what GitHub publishes for that release
+  assert.equal(TINYMIST_VERSION, '0.15.12');
+  assert.equal(PINNED_SHA256[ARM64], GITHUB_SHA256['v0.15.12'][ARM64]);
+  assert.equal(PINNED_SHA256['tinymist-x86_64-apple-darwin.tar.gz'], GITHUB_SHA256['v0.15.12']['tinymist-x86_64-apple-darwin.tar.gz']);
+  // v0.15.8 ships another file under the same asset name: the pin must never be read as that one
+  assert.notEqual(GITHUB_SHA256['v0.15.8'][ARM64], PINNED_SHA256[ARM64]);
+  // every platform the installer downloads for has a well-formed digest for both of its archives
+  for (const key of ['win32-x64', 'win32-arm64', 'linux-x64', 'linux-arm64', 'darwin-arm64', 'darwin-x64']) {
+    const target = targetFor(...key.split('-'));
+    assert.ok(target, key);
+    const typst = typstArchiveFor(target);
+    const names = [`tinymist-${target.triple}${target.kind === 'zip' ? '.zip' : '.tar.gz'}`, `typst-${typst.triple}${typst.ext}`];
+    for (const name of names) assert.match(PINNED_SHA256[name] ?? '', /^[a-f0-9]{64}$/, name);
+  }
+  for (const [name, digest] of Object.entries(PINNED_SHA256)) assert.match(digest, /^[a-f0-9]{64}$/, name);
+});
+
+test('a digest from another release never passes verification, and the archive is deleted', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'typwriter-sha-'));
+  const there = async (p) => stat(p).then(() => true, () => false);
+  try {
+    const archive = join(dir, ARM64);
+    // a stand-in archive (not 30 MB) whose digest is, of course, neither release's
+    const content = Buffer.from('not-the-real-archive');
+    for (const release of [GITHUB_SHA256['v0.15.12'], GITHUB_SHA256['v0.15.8']]) {
+      await writeFile(archive, content);
+      await assert.rejects(
+        () => verifyArchiveSha256(archive, ARM64, { [ARM64]: release[ARM64] }),
+        (e) => {
+          assert.match(e.message, /SHA-256 verification failed/);
+          assert.equal(e.reason, 'checksum');
+          assert.ok(e.message.includes(release[ARM64]), 'names the digest it expected');
+          return true;
+        }
+      );
+      assert.equal(await there(archive), false, 'the archive is gone');
+    }
+    // a malformed pin (not 64 hex digits) is refused outright rather than compared loosely
+    for (const bad of ['', 'abc', 'g'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), null, 42]) {
+      await writeFile(archive, content);
+      await assert.rejects(() => verifyArchiveSha256(archive, ARM64, { [ARM64]: bad }), /Missing pinned SHA-256/);
+      assert.equal(await there(archive), false, String(bad));
+    }
+    // an upper-case pin is the same digest; a missing table is a missing digest
+    const upper = createHash('sha256').update(content).digest('hex').toUpperCase();
+    await writeFile(archive, content);
+    assert.equal(await verifyArchiveSha256(archive, ARM64, { [ARM64]: upper }), upper.toLowerCase());
+    await writeFile(archive, content);
+    await assert.rejects(() => verifyArchiveSha256(archive, ARM64, null), /Missing pinned SHA-256/);
+    assert.equal(await there(archive), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('pinnedDigestMismatch says so before any download when the digest table is for another release', () => {
+  // as shipped: the table belongs to the releases the installer names
+  assert.equal(pinnedDigestMismatch('tinymist'), null);
+  assert.equal(pinnedDigestMismatch('typst'), null);
+  assert.equal(PINNED_SHA256_RELEASES.tinymist, TINYMIST_VERSION);
+  assert.equal(PINNED_SHA256_RELEASES.typst, TYPST_VERSION);
+  // a version bumped without new digests, backwards (0.15.8) or forwards (0.16.0): both releases named
+  for (const bumped of ['0.15.8', '0.16.0']) {
+    const said = pinnedDigestMismatch('tinymist', { versions: { tinymist: bumped, typst: TYPST_VERSION } });
+    assert.match(said, /holds tinymist 0\.15\.12 digests but the installer wants 0\.(15\.8|16\.0)/);
+  }
+  assert.match(pinnedDigestMismatch('typst', { versions: { tinymist: TINYMIST_VERSION, typst: '0.16.0' } }), /holds typst 0\.15\.1 digests/);
+  assert.match(pinnedDigestMismatch('unknown'), /No pinned release recorded/);
+  // the digests moved on with the version: nothing to say
+  assert.equal(pinnedDigestMismatch('tinymist', { releases: { tinymist: '0.16.0' }, versions: { tinymist: '0.16.0' } }), null);
 });
 
 test('host-server enforces token auth, Host/Origin checks, Content-Type, and fast close', async () => {

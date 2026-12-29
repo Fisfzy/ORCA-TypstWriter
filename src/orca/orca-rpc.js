@@ -6,10 +6,34 @@
 //   - Legacy DSH ACP is disabled: acp:* and agent:run never reach the upstream handlers that spawn `dsh`
 //   - git:* runs the sandboxed engine in ./orca-git.js (replacing the upstream "not a repo" stubs), and
 //     orca:openDiff / orca:openSourceControl hand changes over to Orca's own diff tab and sidebar
-import { dirname } from 'node:path';
+//   - Academic features, ported from dsh-typwriter: Local History (history:*), Zotero Better BibTeX
+//     (zotero:*), citation lookups (doi:*) and templates / Typst Universe (templates:*). Every path
+//     the window names is confined to the open workspace first; the data lives under dataRoot.
+import { dirname, isAbsolute, join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { openFileDialog, openFolderDialog, saveFileDialog, messageBoxDialog } from '../host/dialog.js';
 import { assertInsideRoots, createScopedFsOps } from '../host/fsops.js';
 import { createDispatch } from '../host/rpc.js';
+import { orcaDataHome } from '../host/state.js';
+import { createLocalHistory } from '../host/localHistory.js';
+import { zoteroProbe, zoteroSearch, zoteroExport } from '../host/zotero.js';
+import { lookupDoi, searchWorks, lookupIsbn, lookupPmid } from '../host/doi.js';
+import {
+  adoptStagedDir,
+  applyUserTemplate,
+  createStagedDir,
+  deleteUserTemplate,
+  discardStagedDir,
+  fetchTemplateIndex,
+  fetchThumbnail,
+  listUserTemplates,
+  ownStagedDir,
+  saveUserTemplate,
+  surveyProject,
+  unpackUniverseTemplate,
+  updateUserTemplate,
+  SURVEY_MAX_FILES
+} from '../host/templates.js';
 import { runOrcaJson } from './orca-cli.js';
 import { GIT_CHANNELS, createOrcaGit, openOrcaDiff } from './orca-git.js';
 import { normalizeOrcaLocale, workerStrings } from './locale.js';
@@ -34,9 +58,20 @@ export function createOrcaDispatch({
   getOrcaToolchainBinDir = () => '',
   onToolchainDirChange = null,
   onOpenSourceControl = null,
-  cli = null
+  cli = null,
+  // where Local History and saved templates live: the plugin's own data folder, never the project's
+  dataRoot = null,
+  // the Typst version of the installed tinymist, for the Universe gallery's "builds with" filter
+  getTypstVersion = null,
+  // injectable for tests: the network the citation and gallery calls go through
+  fetch = globalThis.fetch,
+  zoteroBase = undefined,
+  doiEndpoints = undefined,
+  universeEndpoints = undefined
 }) {
   const str = () => workerStrings(getLocale());
+  const data = dataRoot || orcaDataHome();
+  const userAgent = 'Typwriter/orca';
 
   const pickDirectory = async (opts) => {
     const def = (opts && typeof opts === 'object' ? opts.defaultPath : null) || (await store.getActiveRoot()) || '';
@@ -253,7 +288,134 @@ export function createOrcaDispatch({
   for (const [channel, method] of Object.entries(GIT_CHANNELS)) {
     base.handlers[channel] = (...args) => git[method](...args);
   }
+  // A clone reports its progress as it goes, on the event the window's onGitCloneProgress listens to.
+  // The window sends (url, parent, name, opts); the progress sink is the host's to add, so no
+  // argument from the page can land where it goes.
+  base.handlers['git:clone'] = (url, parent, name, opts) =>
+    git.gitClone(url, parent, name, opts, typeof emit === 'function' ? (p) => emit('git:cloneProgress', p) : null);
   base.git = git;
+
+  // ---- Academic features, ported from dsh-typwriter ----
+  // Every path the window names is gated by assertInsideRoots (EACCES outside the open workspace);
+  // the path the window sent is then what the stores key on, so a save and a later read of the same
+  // file always agree. Arguments the upstream IPC validated (absolute path, bounded string) are
+  // validated the same way here.
+
+  const confined = async (p) => {
+    if (typeof p !== 'string' || !isAbsolute(p)) throw new Error('Not an absolute path');
+    await assertInsideRoots(p, allowedRoots());
+    return p;
+  };
+  const text = (s, max = Infinity) => {
+    if (typeof s !== 'string' || s.length > max) throw new Error('Not a string');
+    return s;
+  };
+
+  // Local History (../host/localHistory.js): kept in the app's own data, so it is there for a folder
+  // that never had git and never travels with the project.
+  let history = null;
+  const historyStore = () => (history ??= createLocalHistory(data));
+  /** Keep local history, in Preferences, read here too: a window opened before it was turned off
+   *  still asks, and a rename's entry is written here, not by the window */
+  const recording = async () => {
+    const settings = (await store.getSettings()) || {};
+    return settings.localHistory !== false;
+  };
+  base.handlers['history:add'] = async (p, content, source) =>
+    (await recording()) ? historyStore().add(await confined(p), text(content), source === undefined ? undefined : text(source, 200)) : null;
+  base.handlers['history:list'] = async (p) => historyStore().list(await confined(p));
+  base.handlers['history:read'] = async (p, id) => historyStore().read(await confined(p), text(id, 64));
+  base.handlers['history:remove'] = async (p, id) => historyStore().remove(await confined(p), text(id, 64));
+  base.handlers['history:rename'] = async (p, id, label) => historyStore().rename(await confined(p), text(id, 64), text(label, 200));
+  base.handlers['history:removeAll'] = async () => historyStore().removeAll();
+  // the project's files with history, and whether each is still there
+  base.handlers['history:all'] = async (root) =>
+    (await historyStore().all(await confined(root))).map((f) => ({ ...f, exists: existsSync(f.resource) }));
+  // the entries go along either way: turning it off keeps what was kept, which a rename must not strand
+  base.handlers['history:move'] = async (from, to) => {
+    const [src, dest] = [await confined(from), await confined(to)];
+    return historyStore().move(src, dest, await recording());
+  };
+  // what Preferences shows beside Clear Local History
+  base.handlers['history:usage'] = async () => historyStore().usage();
+  // thinning by age and the size cap, a minute after start rather than on every save, and again
+  // each day for a window left open
+  const pruneHistory = () => void history?.prune().catch(() => undefined);
+  setTimeout(() => history && pruneHistory(), 60_000).unref?.();
+  setInterval(() => history && pruneHistory(), 24 * 60 * 60_000).unref?.();
+
+  // Zotero through Better BibTeX's localhost server (../host/zotero.js)
+  const zotero = { fetch, ...(zoteroBase ? { base: zoteroBase } : {}) };
+  base.handlers['zotero:probe'] = async () => zoteroProbe(zotero);
+  base.handlers['zotero:search'] = async (body) => zoteroSearch(body && typeof body === 'object' ? body.query : body, zotero);
+  base.handlers['zotero:export'] = async (body) => {
+    const b = body && typeof body === 'object' ? body : {};
+    return zoteroExport(b.keys, b.translator, zotero);
+  };
+
+  // Citation lookups (../host/doi.js): the dialog sends { doi } | { query } | { isbn } | { pmid };
+  // anything that did not come as a string is taken as nothing asked
+  const arg = (body, name) => {
+    const v = body && typeof body === 'object' ? body[name] : body;
+    return typeof v === 'string' ? v.trim() : '';
+  };
+  base.handlers['doi:lookup'] = async (body) => lookupDoi(arg(body, 'doi'), fetch, userAgent, doiEndpoints);
+  base.handlers['doi:search'] = async (body) => searchWorks(arg(body, 'query'), fetch, userAgent, doiEndpoints);
+  base.handlers['doi:isbn'] = async (body) => lookupIsbn(arg(body, 'isbn'), fetch, userAgent, doiEndpoints);
+  base.handlers['doi:pmid'] = async (body) => lookupPmid(arg(body, 'pmid'), fetch, userAgent, doiEndpoints);
+
+  // Templates: the user's own, saved under the plugin's data folder, and the Typst Universe gallery
+  // (../host/templates.js), whose requests only ever run when the gallery asks.
+  const templatesDir = join(data, 'templates');
+  const requireRoot = (root) => {
+    if (typeof root !== 'string' || !root) throw new Error('Missing folder');
+    return root;
+  };
+  base.handlers['templates:list'] = async () => listUserTemplates(templatesDir);
+  base.handlers['templates:survey'] = async (root) => surveyProject(await confined(requireRoot(root)), SURVEY_MAX_FILES);
+  base.handlers['templates:save'] = async (req) => {
+    if (!req || typeof req !== 'object') throw new Error('A template needs a name.');
+    return saveUserTemplate(templatesDir, { ...req, root: await confined(requireRoot(req.root)) });
+  };
+  base.handlers['templates:update'] = async (body) => {
+    const b = body && typeof body === 'object' ? body : {};
+    return updateUserTemplate(templatesDir, b.id, b.name, b.description);
+  };
+  base.handlers['templates:delete'] = async (id) => deleteUserTemplate(templatesDir, id);
+  base.handlers['templates:apply'] = async (body) => {
+    const b = body && typeof body === 'object' ? body : {};
+    return applyUserTemplate(templatesDir, b.id, await confined(requireRoot(b.root)));
+  };
+  base.handlers['templates:stage'] = async () => createStagedDir(templatesDir);
+  base.handlers['templates:adopt'] = async (body) => {
+    const b = body && typeof body === 'object' ? body : {};
+    const root = await confined(requireRoot(b.root));
+    await adoptStagedDir(templatesDir, b.dir, root);
+    return undefined;
+  };
+  base.handlers['templates:discard'] = async (dir) => {
+    await discardStagedDir(templatesDir, dir);
+    return undefined;
+  };
+  // the Typst version the project will compile with: null shows every template
+  const typstVersion = async () => {
+    if (typeof getTypstVersion === 'function') return (await getTypstVersion()) ?? null;
+    try {
+      const info = await base.handlers['typst:resolve']?.();
+      return info && /^\d+\.\d+\.\d+/.test(String(info.typstVersion)) ? String(info.typstVersion) : null;
+    } catch {
+      return null;
+    }
+  };
+  base.handlers['templates:universeIndex'] = async () => fetchTemplateIndex(fetch, userAgent, await typstVersion(), universeEndpoints);
+  base.handlers['templates:universeThumbnail'] = async (body) => {
+    const b = body && typeof body === 'object' ? body : {};
+    return fetchThumbnail(fetch, userAgent, b.name, b.version, universeEndpoints);
+  };
+  base.handlers['templates:universeUnpack'] = async (body) => {
+    const b = body && typeof body === 'object' ? body : {};
+    return unpackUniverseTemplate(fetch, userAgent, b.name, b.version, ownStagedDir(templatesDir, b.dir), universeEndpoints);
+  };
 
   // ---- Orca's native diff tab & Source Control sidebar ----
   const orcaCli =
