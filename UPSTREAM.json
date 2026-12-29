@@ -1,18 +1,19 @@
 {
   "upstreamRepository": "https://github.com/Fisfzy/dsh-typwriter",
-  "upstreamBranch": "typwriter-orca-1.9",
-  "upstreamCommit": "ca85bb744291c71826fe26fb46da42a88070c1e0",
-  "syncedAt": "2026-12-14T05:40:00.000Z",
-  "note": "Built from source at upstreamCommit with the steps below; app/ holds that build unchanged (no hand edits). The 1.8.1-1.8.4 hand edits of the built bundles now live in that source. Releases 1.7.8-1.8.5 named the wrong upstream commit; 1.8.6 corrected it.",
+  "upstreamBranch": "typwriter-orca-1.10",
+  "upstreamCommit": "675439aab55c4c6fb5eff3a556642d785d8c017d",
+  "syncedAt": "2026-12-29T14:38:18.000Z",
+  "note": "Built from source at upstreamCommit with the steps below; app/ holds that build unchanged (no hand edits). upstreamCommit is the merge of plugin/v1.10-integration (5ea3f4f9) into the Typwriter-Orca line (ca85bb74, 1.9): every v1.10 frontend hardening, five-locale catalogs, PDFViewer i18n and the right-sidebar collapse toggle, with Typwriter-Orca native Agent hooks kept (__TYPWRITER_AGENT_SESSION__, __TYPWRITER_ACTIVE_AGENT_NAME__, typwriter:agent-selected, typwriter:external-select-agent, the throwaway selection-edit agent, session rename/remove). The 1.8.1-1.8.4 hand edits of the built bundles live in that source.",
   "reproduceSteps": [
-    "git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter && git checkout ca85bb744291c71826fe26fb46da42a88070c1e0",
-    "pnpm install --frozen-lockfile",
-    "cd apps/texpile-editor && npx vite build --base /typwriter/app/   (in Git Bash on Windows, export MSYS_NO_PATHCONV=1 first so the base path is not rewritten)",
+    "git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter && git checkout 675439aab55c4c6fb5eff3a556642d785d8c017d",
+    "pnpm install --frozen-lockfile --prefer-offline",
+    "pnpm --filter texpile-editor sync",
+    "cd apps/texpile-editor && pnpm exec vite build --base /typwriter/app/   (in Git Bash on Windows, export MSYS_NO_PATHCONV=1 first so the base path is not rewritten)",
     "node ../../plugin/dsh-typwriter/scripts/prune-app.mjs dist",
-    "Copy apps/texpile-editor/dist/* into plugin/typwriter-orca/app/"
+    "Copy apps/texpile-editor/dist/* into app/ at this repository's root (replacing it whole)"
   ],
   "artifacts": {
-    "app/index.html": "e2caa7d5e36bb136c52fc381e48c8c76c04aaadf394b09b1d18e1bd15508186c",
+    "app/index.html": "80994b9fc09d5f77683c44cd82f2bcf276edcc6d74e555797c78e3408d75823a",
     "app/assets/texpile_typst_syntax_wasm_bg-CvJdeJMF.wasm": "106d91c45be5abcaf167e0767b438dd790fe594d69f1c1451fdfe7dff9718bfa"
   }
 }
