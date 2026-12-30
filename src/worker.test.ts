@@ -2,6 +2,8 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { mock } from 'node:test';
+import { OrcaTypwriterHostServer } from './orca/host-server.js';
 import * as main from './worker';
 
 /**
@@ -145,5 +147,45 @@ test('closeWorkbench stops the loopback server, and Open Workbench starts it aga
     await worker.deactivate();
     restoreEnv('TYPWRITER_SKIP_TAB_CLOSE', saved.skipTabClose);
     restoreEnv('ORCA_CLI_COMMAND', saved.cliCommand);
+  }
+});
+
+test('compile starts before a cold probe finishes, then posts full states without refreshing status', async () => {
+  const previousLazy = process.env.TYPWRITER_LAZY_SERVER;
+  const previousSkip = process.env.TYPWRITER_SKIP_AGENT_PROBE;
+  process.env.TYPWRITER_LAZY_SERVER = '1';
+  process.env.TYPWRITER_SKIP_AGENT_PROBE = '1';
+  const order: string[] = [];
+  const proto = OrcaTypwriterHostServer.prototype;
+  const probe = mock.method(proto, 'probeToolchain', async () => {
+    order.push('probe');
+    const item = { available: false, path: null, version: null };
+    return { tinymist: item, typst: item, l2wordBundled: false };
+  });
+  const compile = mock.method(proto, 'compile', async () => {
+    order.push('compile');
+    return { ok: true, main: 'main.typ', ms: 1 };
+  });
+  let worker: Awaited<ReturnType<typeof mountWorker>> | undefined;
+  try {
+    // The mock host's startup workspace event independently requests a full status.
+    worker = await mountWorker({
+      ...main,
+      default: (orca) => main.default({ ...orca, events: { ...orca.events, on: () => ({ dispose() {} }) } })
+    }, { host: mockOrca() });
+    await worker.request('typwriter.compile');
+    await worker.request('typwriter.compile');
+    assert.deepEqual(order, ['compile', 'probe', 'compile']);
+    const states = worker.posts.filter((p) => p.event === 'typwriter.state')
+      .map((p) => p.payload as { compiling: boolean; lastCompile: { ok: boolean }; toolchain: unknown });
+    assert.deepEqual(states.map((p) => p.compiling), [true, false, true, false]);
+    assert.equal(states.at(-1)?.lastCompile.ok, true);
+    assert.ok(states.every((p) => p.toolchain));
+  } finally {
+    compile.mock.restore();
+    probe.mock.restore();
+    restoreEnv('TYPWRITER_LAZY_SERVER', previousLazy);
+    restoreEnv('TYPWRITER_SKIP_AGENT_PROBE', previousSkip);
+    await worker?.deactivate();
   }
 });

@@ -341,8 +341,21 @@ export function createOrcaDispatch({
   // thinning by age and the size cap, a minute after start rather than on every save, and again
   // each day for a window left open
   const pruneHistory = () => void history?.prune().catch(() => undefined);
-  setTimeout(() => history && pruneHistory(), 60_000).unref?.();
-  setInterval(() => history && pruneHistory(), 24 * 60 * 60_000).unref?.();
+  let pruneTimer;
+  let pruneInterval;
+  base.startHistoryPruning = () => {
+    if (pruneInterval) return;
+    pruneTimer = setTimeout(pruneHistory, 60_000);
+    pruneInterval = setInterval(pruneHistory, 24 * 60 * 60_000);
+    pruneTimer.unref?.();
+    pruneInterval.unref?.();
+  };
+  base.dispose = () => {
+    clearTimeout(pruneTimer);
+    clearInterval(pruneInterval);
+    pruneTimer = pruneInterval = undefined;
+  };
+  base.startHistoryPruning();
 
   // Zotero through Better BibTeX's localhost server (../host/zotero.js)
   const zotero = { fetch, ...(zoteroBase ? { base: zoteroBase } : {}) };

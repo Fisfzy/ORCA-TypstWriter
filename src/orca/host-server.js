@@ -44,6 +44,19 @@ const BASE = '/typwriter';
 const SESSION_COOKIE = 'typwriter_session';
 const UI_REV_COOKIE = 'typwriter_ui_rev';
 
+const MAX_EVENT_QUEUE_BYTES = 1024 * 1024;
+
+// Only share reads that don't start a session, consume a result or modify the project.
+const SHARED_READS = new Set([
+  'fs:scan', 'fs:tree', 'fs:treeScan', 'fs:search', 'fs:read', 'fs:stat', 'fs:probe',
+  'git:status', 'git:log', 'git:fileLog', 'git:show', 'git:showAt', 'git:fileAt',
+  'git:changesIn', 'git:changesSince', 'git:branches', 'git:remotes', 'git:restoreInTheWay',
+  'history:all', 'history:usage', 'history:list', 'history:read',
+  'doi:lookup', 'doi:search', 'doi:isbn', 'doi:pmid', 'zotero:probe', 'zotero:search',
+  'templates:list', 'templates:survey', 'templates:universeIndex', 'templates:universeThumbnail',
+  'typst:resolve', 'typst:packageFiles', 'toolchain:probe'
+]);
+
 function sanitizePdfName(raw) {
   const base = String(raw || '')
     .split(/[\\/]/)
@@ -82,6 +95,24 @@ function probeVersion(exe) {
       child.on('error', () => done(null));
     });
   return attempt(['-V']).then((line) => line ?? attempt(['--version']));
+}
+
+// Keep just the current key per host. A slow lookup stays shared until it settles,
+// and a rejected lookup can be retried immediately.
+function cachedLookup(previous, key, ttl, load) {
+  if (previous && previous.key === key && previous.expires > Date.now()) return previous;
+  const entry = { key, expires: Infinity };
+  entry.promise = load().then(
+    (value) => {
+      entry.expires = Date.now() + ttl;
+      return value;
+    },
+    (error) => {
+      entry.expires = 0;
+      throw error;
+    }
+  );
+  return entry;
 }
 
 function parseCookies(header) {
@@ -193,6 +224,9 @@ export function parseTypstOutline(text) {
 }
 
 export class OrcaTypwriterHostServer {
+  #toolchain;
+  #projectFiles;
+
   constructor({
     pluginRoot = DEFAULT_PLUGIN_ROOT,
     dataRoot = orcaDataHome(),
@@ -226,7 +260,8 @@ export class OrcaTypwriterHostServer {
     // 否则第一个 start/spawn 看到的是空状态。
     void this.store.load().catch(() => {});
     this.logger = createLogger(dataRoot);
-    this.clients = new Set();
+    this.clients = new Map();
+    this.pendingReads = new Map();
     this.pingTimers = new Set();
     this.pendingFrames = [];
     this.claimedRoots = new Set();
@@ -241,13 +276,7 @@ export class OrcaTypwriterHostServer {
         if (this.pendingFrames.length > 500) this.pendingFrames.shift();
         return;
       }
-      for (const res of this.clients) {
-        try {
-          res.write(frame);
-        } catch {
-          this.clients.delete(res);
-        }
-      }
+      for (const send of this.clients.values()) send(frame);
     };
 
     // 工具目录不再永久前置进 process.env.PATH：那样设置里删掉的目录会一直留在 PATH 里，
@@ -356,6 +385,7 @@ export class OrcaTypwriterHostServer {
     const clean = String(dir || '').trim();
     if (clean === this.orcaToolchainBinDir) return;
     this.orcaToolchainBinDir = clean;
+    this.#toolchain = null;
     // 目录真变了才作废探测缓存：worker 每次设置变化都会调到这里，目录没变就不必重探
     this.dispatch?.invalidateToolchainCache?.();
   }
@@ -463,6 +493,72 @@ export class OrcaTypwriterHostServer {
     });
   }
 
+  #readRpc(fn, args) {
+    // A retry after disconnect can join the same work, but never across a change of roots.
+    const key = JSON.stringify([fn, args, this.#allowedRoots()]);
+    const pending = this.pendingReads.get(key);
+    if (pending) return pending;
+    const result = this.dispatch.call(fn, args).finally(() => {
+      if (this.pendingReads.get(key) === result) this.pendingReads.delete(key);
+    });
+    this.pendingReads.set(key, result);
+    return result;
+  }
+
+  #openEvents(res) {
+    // Deleting while iterating preserves FIFO order without shifting the backlog on every write.
+    const queue = new Set();
+    let queuedBytes = 0;
+    let paused = false;
+    const cleanup = () => {
+      clearInterval(ping);
+      this.pingTimers.delete(ping);
+      this.clients.delete(res);
+      res.off('drain', drain);
+      queue.clear();
+    };
+    const disconnect = () => {
+      cleanup();
+      res.destroy();
+    };
+    const send = (frame) => {
+      if (!this.clients.has(res)) return;
+      if (paused) {
+        const bytes = Buffer.byteLength(frame);
+        queuedBytes += bytes;
+        if (queuedBytes > MAX_EVENT_QUEUE_BYTES) return disconnect();
+        queue.add({ frame, bytes });
+        return;
+      }
+      try {
+        // false means the frame was accepted. Only subsequent frames need buffering.
+        if (!res.write(frame)) {
+          paused = true;
+          res.once('drain', drain);
+        }
+      } catch {
+        disconnect();
+      }
+    };
+    const drain = () => {
+      paused = false;
+      for (const item of queue) {
+        queue.delete(item);
+        queuedBytes -= item.bytes;
+        send(item.frame);
+        if (paused) break;
+      }
+    };
+    const ping = setInterval(() => send(': ping\n\n'), 25000);
+    ping.unref?.();
+    this.pingTimers.add(ping);
+    res.once('close', cleanup);
+    res.once('error', disconnect);
+    this.clients.set(res, send);
+    send(': typwriter events\n\n');
+    for (const frame of this.pendingFrames.splice(0)) send(frame);
+  }
+
   async #handle(req, res) {
     const guard = this.#checkOriginAndHost(req);
     if (!guard.ok) {
@@ -499,18 +595,27 @@ export class OrcaTypwriterHostServer {
         if (fn === 'workspace:claim' && typeof args[0] === 'string' && args[0].trim()) {
           this.claimedRoots.add(args[0]);
         }
-        const value = await this.dispatch.call(fn, args);
+        const read = SHARED_READS.has(fn);
+        if (read && res.destroyed) return;
+        if (!read && /^(fs|git|history|templates|workspace):/.test(fn)) this.pendingReads.clear();
+        const value = await (read ? this.#readRpc(fn, args) : this.dispatch.call(fn, args));
+        if (fn === 'typst:tinymist:install' || fn === 'typst:tinymist:remove' || (fn === 'toolchain:probe' && args[0]?.refresh)) {
+          this.#toolchain = null;
+        }
+        if (!read && /^(fs|git|templates):/.test(fn)) this.#projectFiles = null;
         if ((fn === 'dialog:openFolder' || fn === 'dialog:pickFolder') && typeof value === 'string' && value.trim()) {
           this.claimedRoots.add(value);
         } else if (fn === 'dialog:pickFile' && typeof value === 'string' && value.trim()) {
           this.claimedRoots.add(dirname(value));
         }
+        if (res.destroyed) return;
         if (oneway) {
           res.writeHead(204).end();
           return;
         }
         return sendJson(res, 200, { ok: true, value: value ?? null });
       } catch (e) {
+        if (res.destroyed) return;
         if (!String(fn).startsWith('fs:') && !String(fn).startsWith('agent:')) {
           this.logger.write(`[rpc] ${fn} failed: ${String(e?.message || e)}`);
         }
@@ -617,12 +722,19 @@ export class OrcaTypwriterHostServer {
       const dir = (await this.store.getActiveRoot()) || join(this.dataRoot, 'exports');
       const wanted = sanitizePdfName(url.searchParams.get('name'));
       await mkdir(dir, { recursive: true });
-      let target = join(dir, wanted);
       const stem = wanted.replace(/\.pdf$/i, '');
-      for (let n = 1; existsSync(target) && n < 1000; n++) target = join(dir, `${stem} (${n}).pdf`);
-      await writeFile(target, raw);
-      this.logger.write(`[pdf-save] ${target} (${raw.length} B)`);
-      return sendJson(res, 200, { saved: true, path: target });
+      for (let n = 0; n < 1000; n++) {
+        const target = join(dir, n ? `${stem} (${n}).pdf` : wanted);
+        try {
+          await writeFile(target, raw, { flag: 'wx' });
+        } catch (e) {
+          if (e.code === 'EEXIST') continue;
+          return sendJson(res, 500, { saved: false, error: String(e.message || e) });
+        }
+        this.logger.write(`[pdf-save] ${target} (${raw.length} B)`);
+        return sendJson(res, 200, { saved: true, path: target });
+      }
+      return sendJson(res, 409, { saved: false, error: 'No available PDF filename for ' + wanted });
     }
 
     // ---- Authenticated GET streams & files ----
@@ -663,35 +775,7 @@ export class OrcaTypwriterHostServer {
         connection: 'keep-alive',
         'x-accel-buffering': 'no'
       });
-      res.write(': typwriter events\n\n');
-      this.clients.add(res);
-      if (this.pendingFrames.length) {
-        const buffered = this.pendingFrames.splice(0, this.pendingFrames.length);
-        for (const f of buffered) {
-          try {
-            res.write(f);
-          } catch {
-            break;
-          }
-        }
-      }
-      const ping = setInterval(() => {
-        try {
-          res.write(': ping\n\n');
-        } catch {
-          clearInterval(ping);
-          this.pingTimers.delete(ping);
-          this.clients.delete(res);
-        }
-      }, 25000);
-      ping.unref?.();
-      this.pingTimers.add(ping);
-      req.on('close', () => {
-        clearInterval(ping);
-        this.pingTimers.delete(ping);
-        this.clients.delete(res);
-      });
-      return;
+      return this.#openEvents(res);
     }
 
     if (p === `${BASE}/shim.js`) {
@@ -817,6 +901,7 @@ export class OrcaTypwriterHostServer {
         // A new workbench: the session bridge takes sessions again, and the last one's events
         // were dropped rather than kept for this one.
         this.stopped = false;
+        this.dispatch.startHistoryPruning?.();
         this.orcaSession.reopen();
         // Selection-edit agents a previous run left open are closed now (their changes stay).
         this.regionEdits.cleanupLeftovers().catch(() => {});
@@ -867,7 +952,13 @@ export class OrcaTypwriterHostServer {
     return picked;
   }
 
-  async probeToolchain() {
+  probeToolchain() {
+    const key = JSON.stringify(this.#userToolDirs());
+    this.#toolchain = cachedLookup(this.#toolchain, key, 30_000, () => this.#readToolchain());
+    return this.#toolchain.promise;
+  }
+
+  async #readToolchain() {
     // 与 LSP / 终端 / 编译同一套解析：用户配置的目录 → 托管 binDir → 随包 bin/ → PATH
     const extraDirs = await this.dispatch.getExtraBinDirs();
     const tm = findTinymist(this.binDir, false, extraDirs);
@@ -892,6 +983,11 @@ export class OrcaTypwriterHostServer {
     };
   }
 
+  listProjectFiles(root) {
+    this.#projectFiles = cachedLookup(this.#projectFiles, root, 1500, () => listTypFiles(root, 50));
+    return this.#projectFiles.promise;
+  }
+
   async detectMainTypFile(root) {
     if (!root || !existsSync(root)) return null;
     try {
@@ -903,7 +999,7 @@ export class OrcaTypwriterHostServer {
     } catch {
       /* no project config */
     }
-    const files = await listTypFiles(root, 40);
+    const files = await this.listProjectFiles(root);
     if (!files.length) return null;
     const preferred = files.find((f) => /(^|\/)(main|paper|thesis)\.typ$/i.test(f));
     return preferred || files[0];
@@ -942,7 +1038,11 @@ export class OrcaTypwriterHostServer {
 
   async installToolchain() {
     await mkdir(this.binDir, { recursive: true });
-    return this.installer.install();
+    try {
+      return await this.installer.install();
+    } finally {
+      this.#toolchain = null;
+    }
   }
 
   async doctorWordExport() {
@@ -999,7 +1099,7 @@ export class OrcaTypwriterHostServer {
       clearInterval(timer);
     }
     this.pingTimers.clear();
-    for (const res of this.clients) {
+    for (const res of this.clients.keys()) {
       try {
         res.end();
       } catch {
@@ -1007,9 +1107,13 @@ export class OrcaTypwriterHostServer {
       }
     }
     this.clients.clear();
+    this.pendingReads.clear();
+    this.#projectFiles = this.#toolchain = null;
     // Each one runs even when the one before it fails: a child that will not stop must not keep
     // the others alive.
     for (const [what, stop] of [
+      ['dispatch', () => this.dispatch?.dispose?.()],
+      ['tinymist installer', () => this.installer?.cancel?.()],
       ['region edits', () => this.regionEdits.close()],
       ['orca sessions', () => this.orcaSession.close()],
       ['terminals', () => this.terminals.killAll()],
