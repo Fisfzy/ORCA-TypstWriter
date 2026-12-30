@@ -51,6 +51,23 @@ function browser(t, { rpc = () => true, polling = false } = {}) {
   return { window, document, streams, calls, tick: (ms) => t.mock.timers.tick(ms) };
 }
 
+test('locale events update the Orca locale while respecting the workbench language', (t) => {
+  const { window, document, streams } = browser(t);
+  const settings = { uiLocale: 'en' };
+  window.__TEXPILE_BOOTSTRAP__ = { settings };
+  const change = (locale) => streams[0].emit('orca:locale-changed', JSON.stringify({ locale }));
+  change('zh-Hans');
+  assert.equal(window.__TYPWRITER_LOCALE__, 'zh-Hans');
+  assert.equal(window.texpileNative.bootstrap.settings.uiLocale, 'zh-Hans');
+  assert.equal(document.documentElement.lang, 'zh-Hans');
+
+  Object.assign(settings, { uiLocaleOverride: true, uiLocale: 'de' });
+  change('zh-Hant');
+  assert.equal(window.__TYPWRITER_LOCALE__, 'zh-Hant');
+  assert.equal(window.texpileNative.bootstrap.settings.uiLocale, 'de');
+  assert.equal(document.documentElement.lang, 'de');
+});
+
 test('agent panel coalesces DOM changes per frame and schedules subsequent frames', (t) => {
   const { window, document, tick } = browser(t);
   assert.equal(document.scans, 1);

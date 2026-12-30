@@ -361,8 +361,9 @@ export class OrcaTypwriterHostServer {
       this.orcaLocale = bcp47.trim();
       const nextMapped = normalizeOrcaLocale(this.orcaLocale);
       if (nextMapped !== prevMapped) {
+        // effectiveSettings() follows this.orcaLocale on every read unless the user chose a language.
+        // Writing here would race settings:set and could erase that choice.
         this.emit('orca:locale-changed', { locale: nextMapped });
-        this.store.setSettings({ uiLocaleOverride: false }).catch(() => {});
       }
     }
   }

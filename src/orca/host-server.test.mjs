@@ -136,6 +136,59 @@ const pidIsListed = async (srv, pid) =>
 
 const hasExited = (child) => child.exitCode !== null || child.signalCode !== null;
 
+test('Orca locale changes reach open pages and bootstrap without overwriting a language choice', async (t) => {
+  const srv = await newHost(t, 0);
+  const settings = () => srv.dispatch.call('settings:get', []);
+  const bootstrap = () => srv.dispatch.call('window:bootstrap', []);
+  await srv.store.setSettings({ uiLocale: 'en', uiLocaleOverride: false });
+  srv.setOrcaLocale('zh-CN');
+  srv.setOrcaLocale('zh-Hans');
+  assert.equal((await settings()).uiLocale, 'zh-Hans');
+  assert.equal((await bootstrap()).settings.uiLocale, 'zh-Hans');
+  assert.equal(srv.pendingFrames.length, 1, 'equivalent locale tags need only one update');
+  assert.match(srv.pendingFrames[0], /event: orca:locale-changed\ndata: .*"locale":"zh-Hans"/);
+
+  await srv.dispatch.call('settings:set', [{ uiLocale: 'de' }]);
+  const writes = t.mock.method(srv.store, 'setSettings');
+  srv.setOrcaLocale('zh-TW');
+  assert.equal(srv.orcaLocale, 'zh-TW');
+  assert.equal(writes.mock.callCount(), 0, 'changing Orca language must not write user settings');
+  assert.equal((await srv.store.getSettings()).uiLocaleOverride, true);
+  assert.equal((await settings()).uiLocale, 'de');
+  assert.equal((await bootstrap()).settings.uiLocale, 'de');
+});
+
+test('shipped workspace hides its web menu only behind the two-way native menu capability', async () => {
+  // Follow the current entry's chunks so a stale asset cannot make an old build pass.
+  const app = new URL('../../app/', import.meta.url);
+  const asset = (name) => readFile(new URL(`assets/${name}`, app), 'utf8');
+  const html = await readFile(new URL('index.html', app), 'utf8');
+  const entry = /<script type="module"[^>]+src="[^"]*assets\/([^"/]+\.js)"/.exec(html);
+  assert.ok(entry, 'missing SPA entry');
+  const routes = new Set((await asset(entry[1])).match(/WorkspaceView-[\w-]+\.js/g));
+  const workspace = (await Promise.all([...routes].map(asset))).join('\n');
+  assert.ok(workspace.includes('<nav class="app-no-drag'), 'missing workspace menu');
+
+  // Vite renames the flag and the helper. Identify the flag beside the native action handlers,
+  // then trace its initializer to the imported function instead of relying on a particular hash.
+  const gate = /(?:let|const|var) ([\w$]+)=([\w$]+)\(\);[^;]{0,80}\(\{file:[\w$]+,newFile:[\w$]+,openFolder:/.exec(workspace);
+  assert.ok(gate, 'the menu flag must use the capability helper, not isMac && isDesktop()');
+  assert.ok(workspace.includes(`=>{${gate[1]}||`), 'the web menu renders when the flag is false');
+  const imports = workspace.matchAll(/import\{([^}]+)\}from"\.\/([^"/]+\.js)"/g);
+  for (const [, names, file] of imports) {
+    const binding = names.split(',').find((name) => name.split(' as ').at(-1) === gate[2]);
+    if (!binding) continue;
+    const code = await asset(file);
+    const check = /function ([\w$]+)\([^{}]*\)\{return [^{}]*typeof [\w$]+\?\.publishMenuState===?`function`&&typeof [\w$]+\.onMenuAction===?`function`/.exec(code);
+    assert.ok(check, 'both menu methods must be callable');
+    const exported = binding.split(' as ')[0];
+    const specifier = check[1] === exported ? exported : `${check[1]} as ${exported}`;
+    assert.ok(code.split('export{').at(-1).split('}')[0].split(',').includes(specifier), 'the menu uses the checked export');
+    return;
+  }
+  assert.fail('missing native menu capability import');
+});
+
 test('host-server close() leaves nothing of the workbench behind, and start() serves it again', async (t) => {
   const srv = await newHost(t, await freePort());
   const plane = await listenDataPlane(t);

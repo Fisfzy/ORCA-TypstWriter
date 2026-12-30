@@ -25,7 +25,9 @@
   var RPC = '/typwriter/api/rpc';
 
   function shimLocale() {
+    var settings = window.__TEXPILE_BOOTSTRAP__ && window.__TEXPILE_BOOTSTRAP__.settings;
     var raw = String(
+      (settings && settings.uiLocaleOverride === true && settings.uiLocale) ||
       window.__TYPWRITER_LOCALE__ ||
         (document && document.documentElement && document.documentElement.lang) ||
         'en'
@@ -3114,7 +3116,11 @@
   on('orca:locale-changed', function (ev) {
     if (ev && ev.locale) {
       window.__TYPWRITER_LOCALE__ = ev.locale;
-      if (document && document.documentElement) document.documentElement.lang = ev.locale;
+      // A queued event can arrive before the SPA reads its snapshot. Already rendered Paraglide
+      // messages refresh on the next page load, so leave the open editor and unsaved work alone.
+      var settings = window.__TEXPILE_BOOTSTRAP__ && window.__TEXPILE_BOOTSTRAP__.settings;
+      if (settings && !settings.uiLocaleOverride) settings.uiLocale = ev.locale;
+      if (document && document.documentElement) document.documentElement.lang = shimLocale();
       refreshAgentPill(); // 胶囊上的提示文字是按当时的界面语言写的
     }
   });

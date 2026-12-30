@@ -1,0 +1,1 @@
+export{t as typstIslandLanguage,n as typstLanguage}from"./typstLanguage-Bi12ThW7.js";

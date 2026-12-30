@@ -61,6 +61,30 @@ function restoreEnv(name: string, value: string | undefined): void {
   else process.env[name] = value;
 }
 
+test('worker starts the host with the system locale even when LANG is C.UTF-8', async () => {
+  const { LANG, TYPWRITER_LAZY_SERVER, TYPWRITER_SKIP_AGENT_PROBE } = process.env;
+  process.env.LANG = 'C.UTF-8';
+  process.env.TYPWRITER_LAZY_SERVER = '1';
+  process.env.TYPWRITER_SKIP_AGENT_PROBE = '1';
+  const resolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+  const locale = mock.method(Intl.DateTimeFormat.prototype, 'resolvedOptions', function (this: Intl.DateTimeFormat) {
+    return { ...resolved.call(this), locale: 'zh-CN' };
+  });
+  let worker: Awaited<ReturnType<typeof mountWorker>> | undefined;
+  try {
+    worker = await mountWorker(main, { host: mockOrca() });
+    // No panel locale has arrived yet. This reads the locale of the host constructed by activate().
+    const status = (await worker.request('typwriter.status')) as { locale: string };
+    assert.equal(status.locale, 'zh-Hans');
+  } finally {
+    locale.mock.restore();
+    restoreEnv('LANG', LANG);
+    restoreEnv('TYPWRITER_LAZY_SERVER', TYPWRITER_LAZY_SERVER);
+    restoreEnv('TYPWRITER_SKIP_AGENT_PROBE', TYPWRITER_SKIP_AGENT_PROBE);
+    await worker?.deactivate();
+  }
+});
+
 test('starts loopback server, reports status, and shuts down cleanly', async () => {
   const worker = await mountWorker(main, { host: mockOrca() });
   try {

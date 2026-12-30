@@ -381,7 +381,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     pluginRoot: PLUGIN_ROOT,
     preferredPort,
     extraBinDirs: customBinDir ? [customBinDir] : [],
-    orcaLocale: systemLocale(),
+    locale: systemLocale(),
     onToolchainDirChange: async (dir: string) => {
       try {
         await orca.settings.set('toolchainBinDir', dir);

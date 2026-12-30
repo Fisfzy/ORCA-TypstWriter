@@ -1,19 +1,28 @@
 {
   "upstreamRepository": "https://github.com/Fisfzy/dsh-typwriter",
   "upstreamBranch": "typwriter-orca-1.10",
-  "upstreamCommit": "675439aab55c4c6fb5eff3a556642d785d8c017d",
-  "syncedAt": "2026-12-29T14:38:18.000Z",
-  "note": "Built from source at upstreamCommit with the steps below; app/ holds that build unchanged (no hand edits). upstreamCommit is the merge of plugin/v1.10-integration (5ea3f4f9) into the Typwriter-Orca line (ca85bb74, 1.9): every v1.10 frontend hardening, five-locale catalogs, PDFViewer i18n and the right-sidebar collapse toggle, with Typwriter-Orca native Agent hooks kept (__TYPWRITER_AGENT_SESSION__, __TYPWRITER_ACTIVE_AGENT_NAME__, typwriter:agent-selected, typwriter:external-select-agent, the throwaway selection-edit agent, session rename/remove). The 1.8.1-1.8.4 hand edits of the built bundles live in that source.",
+  "upstreamCommit": "93eb3bfd8207327582b0c1cc2a4da5cd878846a7",
+  "syncedAt": "2026-12-30T03:39:34.000Z",
+  "note": "upstreamCommit identifies the SPA base revision. The working tree also contains the menu and locale fixes identified by sourceOverrides (SHA-256). The complete editor build includes the native Orca Agent hooks, dictionaries and grammar engine. The files in app/ are copied unchanged from dist/.",
   "reproduceSteps": [
-    "git clone https://github.com/Fisfzy/dsh-typwriter.git && cd dsh-typwriter && git checkout 675439aab55c4c6fb5eff3a556642d785d8c017d",
+    "Use the typwriter-orca-1.10 checkout at upstreamCommit with the menu and locale changes matching sourceOverrides.",
     "pnpm install --frozen-lockfile --prefer-offline",
     "pnpm --filter texpile-editor sync",
-    "cd apps/texpile-editor && pnpm exec vite build --base /typwriter/app/   (in Git Bash on Windows, export MSYS_NO_PATHCONV=1 first so the base path is not rewritten)",
-    "node ../../plugin/dsh-typwriter/scripts/prune-app.mjs dist",
-    "Copy apps/texpile-editor/dist/* into app/ at this repository's root (replacing it whole)"
+    "pnpm --filter=texpile-editor run build",
+    "Replace app/ with the full contents of apps/texpile-editor/dist/."
   ],
   "artifacts": {
-    "app/index.html": "80994b9fc09d5f77683c44cd82f2bcf276edcc6d74e555797c78e3408d75823a",
+    "app/index.html": "fbce2c2615284e326c89fbd318958fe20762332f352194a180464efb22fbc99d",
+    "app/assets/harper_wasm_bg-BnO2gAsz.wasm": "59594a825a04c152a5e0a47ccbd3d2c89efc98469658de0f0d2a1df27093ba00",
     "app/assets/texpile_typst_syntax_wasm_bg-CvJdeJMF.wasm": "106d91c45be5abcaf167e0767b438dd790fe594d69f1c1451fdfe7dff9718bfa"
+  },
+  "sourceOverrides": {
+    "apps/texpile-editor/src/lib/chrome/TitleBar.svelte": "643b0d0aa1fdcc2541122ccc646fe711b5189dc5ae8c67a99d28c41c848c9fd1",
+    "apps/texpile-editor/src/lib/chrome/WorkspaceMenuBar.svelte": "ffafbb217b7f130e849e30d8eb848a7190f45b06847fc9ae067bbaea256f89b9",
+    "apps/texpile-editor/src/lib/chrome/menubar/WindowMenu.svelte": "ced8e2f88b313e582491207de3ad342db52d29477b21808ab32facf333706233",
+    "apps/texpile-editor/src/lib/chrome/windowOverlay.ts": "f5b0af4cbea76768532d628d14e29581da622f4cbb218a24d878d6c9752c6128",
+    "apps/texpile-editor/src/lib/migration/settings.ts": "2e420ce19226846d37a1ed8658e8491eb894ee15dbcbad020c902e984ea9e3d9",
+    "apps/texpile-editor/src/lib/modals/window/search/prefsTabs.ts": "947bdba57f41d2df9b90b746fedbba09333bee348498610f6c48bcd25492cb5c",
+    "apps/texpile-editor/src/lib/workspace/nativeMenu.ts": "a405802b02fba4586184e039aac138f9cb840c84f99d7ed2c663f47a94569c0a"
   }
 }
