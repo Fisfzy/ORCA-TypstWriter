@@ -7,6 +7,8 @@
 // shapes are the ones the dialog reads: { ok: true, ... } or { ok: false, reason, error? }, with
 // 'offline' for a request that did not land and 'not-found' for one that landed on nothing.
 
+import { text as readText } from 'node:stream/consumers';
+
 export const LOOKUP_ENDPOINTS = Object.freeze({
   /** doi.org's content negotiation: hands the request on to whichever registry issued the DOI */
   doi: 'https://doi.org',
@@ -17,6 +19,8 @@ export const LOOKUP_ENDPOINTS = Object.freeze({
 });
 
 const TIMEOUT_MS = 15_000;
+const BIBTEX_BYTES = 1024 * 1024;
+const REGISTRY_BYTES = 4 * 1024 * 1024;
 // more than the dialog shows: the ranking needs room to lift the right paper out of a source's order
 const CROSSREF_ROWS = 20;
 const DATACITE_ROWS = 25;
@@ -57,20 +61,10 @@ export function doiUrl(doi, endpoints = LOOKUP_ENDPOINTS) {
  */
 export async function lookupDoi(doi, fetch, userAgent, endpoints = LOOKUP_ENDPOINTS) {
   if (!shaped(DOI_RE, doi)) return { ok: false, reason: 'not-found' };
-  let res;
-  try {
-    res = await fetch(doiUrl(doi, endpoints), {
-      headers: { Accept: 'application/x-bibtex; charset=utf-8', 'User-Agent': userAgent },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(TIMEOUT_MS)
-    });
-  } catch (e) {
-    return { ok: false, reason: 'offline', error: e instanceof Error ? e.message : String(e) };
-  }
-  if (res.status === 404) return { ok: false, reason: 'not-found' };
-  if (res.status === 406 || res.status === 415) return { ok: false, reason: 'no-bibtex' };
-  if (!res.ok) return { ok: false, reason: 'failed', error: `HTTP ${res.status}` };
-  const bibtex = await res.text();
+  const got = await getText(doiUrl(doi, endpoints), fetch, userAgent, 'application/x-bibtex; charset=utf-8', BIBTEX_BYTES);
+  if (got.status === 406 || got.status === 415) return { ok: false, reason: 'no-bibtex' };
+  if (!got.ok) return failure(got);
+  const bibtex = got.body;
   return /^\s*@\w+\s*\{/.test(bibtex) ? { ok: true, bibtex } : { ok: false, reason: 'no-bibtex' };
 }
 
@@ -102,8 +96,8 @@ export async function searchWorks(query, fetch, userAgent, endpoints = LOOKUP_EN
 
   const [c, p, e] = await Promise.all([crossref, phrase, everyWord]);
   if (!c.ok && !p.ok && !e.ok) {
-    const offline = [c, p, e].some((a) => !a.ok && a.reason === 'offline');
-    return { ok: false, reason: offline ? 'offline' : 'failed', error: c.error };
+    const failed = [c, p, e].find((a) => a.reason === 'offline') ?? c;
+    return { ok: false, reason: failed.reason, error: failed.error };
   }
 
   const hits = [];
@@ -181,21 +175,57 @@ export async function lookupPmid(pmid, fetch, userAgent, endpoints = LOOKUP_ENDP
 
 // ---- plumbing ---------------------------------------------------------------------------------------
 
-/** { ok: true, body } | { ok: false, reason: 'offline' | 'failed', status?, error? } */
-async function getJson(url, fetch, userAgent) {
-  let res;
+// Shared by the academic fetches. Cancel rejected responses so the connection can be released.
+export function discardBody(res) {
+  res.body?.cancel().catch(() => {});
+}
+
+/** Content-Length may be absent or describe compressed bytes. Count the decoded chunks too.
+ *  Exiting the loop early cancels the fetch stream, including when a disk write fails. */
+export async function* limitedBody(res, limit) {
+  const tooLarge = () => new RangeError(`Response too large (limit ${limit} bytes)`);
+  if (Number(res.headers.get('content-length')) > limit) {
+    discardBody(res);
+    throw tooLarge();
+  }
+  let size = 0;
+  for await (const chunk of res.body ?? []) {
+    size += chunk.byteLength;
+    if (size > limit) throw tooLarge();
+    yield chunk;
+  }
+}
+
+// A fetch deadline can surface as AbortError while consuming the body.
+export function isTimeout(err) {
+  const code = err?.cause?.code ?? err?.code;
+  return err?.name === 'TimeoutError' || err?.name === 'AbortError' || code === 'ETIMEDOUT' || /^UND_ERR_\w+_TIMEOUT$/.test(code);
+}
+
+async function getText(url, fetch, userAgent, accept, limit) {
   try {
-    res = await fetch(url, {
-      headers: { Accept: 'application/json', 'User-Agent': userAgent },
+    const res = await fetch(url, {
+      headers: { Accept: accept, 'User-Agent': userAgent },
       redirect: 'follow',
       signal: AbortSignal.timeout(TIMEOUT_MS)
     });
+    if (!res.ok) {
+      discardBody(res);
+      return { ok: false, reason: 'failed', status: res.status, error: `HTTP ${res.status}` };
+    }
+    return { ok: true, body: await readText(limitedBody(res, limit)) };
   } catch (e) {
+    if (e instanceof RangeError) return { ok: false, reason: 'failed', error: e.message };
+    if (isTimeout(e)) return { ok: false, reason: 'offline', error: 'Request timed out' };
     return { ok: false, reason: 'offline', error: e instanceof Error ? e.message : String(e) };
   }
-  if (!res.ok) return { ok: false, reason: 'failed', status: res.status, error: `HTTP ${res.status}` };
+}
+
+async function getJson(url, fetch, userAgent) {
+  const got = await getText(url, fetch, userAgent, 'application/json', REGISTRY_BYTES);
+  if (!got.ok) return got;
   try {
-    return { ok: true, body: await res.json() };
+    return { ok: true, body: JSON.parse(got.body) };
   } catch {
     return { ok: false, reason: 'failed', error: 'not JSON' };
   }

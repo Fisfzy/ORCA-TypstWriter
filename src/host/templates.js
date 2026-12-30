@@ -12,13 +12,16 @@
 // gallery asks: its index, a thumbnail, and the one package the author picked.
 
 import { execFile } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, createWriteStream } from 'node:fs';
 import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { buffer, text } from 'node:stream/consumers';
+import { pipeline } from 'node:stream/promises';
 
 import { isRemoteUrl, withoutSignIn } from '../orca/orca-git.js';
+import { discardBody, limitedBody } from './doi.js';
 
 // ---- naming -----------------------------------------------------------------------------------------
 
@@ -391,6 +394,9 @@ export const UNIVERSE_ENDPOINTS = Object.freeze({
 });
 
 const UNIVERSE_TIMEOUT_MS = 20_000;
+const INDEX_BYTES = 16 * 1024 * 1024;
+const THUMBNAIL_BYTES = 2 * 1024 * 1024;
+const ARCHIVE_BYTES = 64 * 1024 * 1024;
 // the list barely changes within a sitting; reopening the gallery should not download it again
 const INDEX_FRESH_MS = 15 * 60 * 1000;
 const PACKAGE_NAME = /^[a-z0-9][a-z0-9-]*$/;
@@ -462,25 +468,35 @@ export function clearTemplateIndexCache() {
   cached = null;
 }
 
-/** `typst` is the Typst version of the tinymist that creates the project, null when none was found */
+async function downloadIndex(fetch, userAgent, url) {
+  try {
+    const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(UNIVERSE_TIMEOUT_MS) });
+    if (!res.ok) {
+      discardBody(res);
+      return { ok: false, reason: 'failed', error: `HTTP ${res.status}` };
+    }
+    const index = JSON.parse(await text(limitedBody(res, INDEX_BYTES)));
+    if (!Array.isArray(index) || !index.some(templateOf)) return { ok: false, reason: 'failed', error: 'The index lists no templates.' };
+    return { ok: true, index };
+  } catch (e) {
+    const reason = e instanceof RangeError || e instanceof SyntaxError ? 'failed' : 'offline';
+    return { ok: false, reason, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** Share the raw index even during a cold fetch. Each caller filters for its own Typst version. */
 export async function fetchTemplateIndex(fetch, userAgent, typst = null, endpoints = UNIVERSE_ENDPOINTS) {
-  if (cached && Date.now() - cached.at < INDEX_FRESH_MS) return { ok: true, templates: templatesFromIndex(cached.index, typst) };
-  let res;
-  try {
-    res = await fetch(endpoints.index, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(UNIVERSE_TIMEOUT_MS) });
-  } catch (e) {
-    return { ok: false, reason: 'offline', error: e instanceof Error ? e.message : String(e) };
+  if (!cached || cached.url !== endpoints.index || Date.now() >= cached.expires) {
+    const entry = { url: endpoints.index, expires: Infinity };
+    entry.result = downloadIndex(fetch, userAgent, entry.url).then((result) => {
+      if (result.ok) entry.expires = Date.now() + INDEX_FRESH_MS;
+      else if (cached === entry) cached = null;
+      return result;
+    });
+    cached = entry;
   }
-  if (!res.ok) return { ok: false, reason: 'failed', error: `HTTP ${res.status}` };
-  let parsed;
-  try {
-    parsed = await res.json();
-  } catch (e) {
-    return { ok: false, reason: 'failed', error: e instanceof Error ? e.message : String(e) };
-  }
-  if (!Array.isArray(parsed) || !templatesFromIndex(parsed).length) return { ok: false, reason: 'failed', error: 'The index lists no templates.' };
-  cached = { at: Date.now(), index: parsed };
-  return { ok: true, templates: templatesFromIndex(parsed, typst) };
+  const result = await cached.result;
+  return result.ok ? { ok: true, templates: templatesFromIndex(result.index, typst) } : result;
 }
 
 /** the address of a package's files, strictly by name and version: both end up in the address */
@@ -501,8 +517,12 @@ export async function fetchThumbnail(fetch, userAgent, name, version, endpoints 
   try {
     const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(UNIVERSE_TIMEOUT_MS) });
     const type = res.headers.get('content-type') ?? '';
-    if (!res.ok || !type.startsWith('image/')) return { ok: false };
-    return { ok: true, bytes: new Uint8Array(await res.arrayBuffer()), type };
+    if (!res.ok || !type.startsWith('image/')) {
+      discardBody(res);
+      return { ok: false };
+    }
+    const bytes = await buffer(limitedBody(res, THUMBNAIL_BYTES));
+    return { ok: true, bytes: { base64: bytes.toString('base64') }, type };
   } catch {
     return { ok: false };
   }
@@ -557,17 +577,20 @@ function untar(archive, into, platform = process.platform, env = process.env) {
 export async function unpackUniverseTemplate(fetch, userAgent, name, version, dir, endpoints = UNIVERSE_ENDPOINTS, tar = {}) {
   const url = packageUrl(name, version, endpoints);
   if (!url) throw new Error('Unknown template.');
-  let res;
-  try {
-    res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-  } catch (e) {
-    throw new Error(`failed to download package (${e instanceof Error ? e.message : String(e)})`, { cause: e });
-  }
-  if (!res.ok) throw new Error(`failed to download package (HTTP ${res.status})`);
   const work = await mkdtemp(join(tmpdir(), 'typwriter-universe-'));
   try {
     const archive = join(work, 'package.tar.gz');
-    await writeFile(archive, new Uint8Array(await res.arrayBuffer()));
+    try {
+      const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal });
+      if (!res.ok) {
+        discardBody(res);
+        throw new Error(`HTTP ${res.status}`);
+      }
+      await pipeline(limitedBody(res, ARCHIVE_BYTES), createWriteStream(archive), { signal });
+    } catch (e) {
+      throw new Error(`failed to download package (${e instanceof Error ? e.message : String(e)})`, { cause: e });
+    }
     const pkg = join(work, 'package');
     await mkdir(pkg);
     await untar(archive, pkg, tar.platform, tar.env);

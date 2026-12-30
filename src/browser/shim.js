@@ -396,13 +396,13 @@
 
   // ---- 请求/响应 RPC（对应 ipcRenderer.invoke） ----
   // 宿主在面板切换等瞬间可能把请求挂住（实测 iframe 重建时 settings:get 永久 pending，
-  // 应用卡在启动屏）：每次调用带超时，超时重试一次，两次都失败才报错。
-  function fetchOnce(fn, args, signal) {
+  // 应用卡在启动屏）：给请求设上限，连接失败的只读请求可以重试一次。
+  function fetchOnce(body, signal) {
     return fetch(RPC, {
       method: 'POST',
       headers: jsonHeaders(),
       credentials: 'same-origin',
-      body: JSON.stringify({ fn: fn, args: args }),
+      body: body,
       signal: signal
     }).then(function (res) {
       return res.json();
@@ -433,7 +433,7 @@
 
   // 超时按通道分类，不再一刀切：
   //  - PATIENT：等再久也算正常（模型回话、下载、编译、用户还开着的对话框），不设超时；
-  //  - IDEMPOTENT：只读且可重复的通道，超时后重试一次；
+  //  - IDEMPOTENT：慢查询共用原来两次尝试的 30s，避免 15s 时宿主还在算又发一次；
   //  - 其余（写入类）：超时就报错，不重发——上一次其实还在跑，重发会把一件事做两遍
   //    （润色因此报过「上一次润色还在进行」，文件操作也会重复）。
   // git：联网的（fetch/push/sync/publish/combine/clone）与会跑钩子、过滤器（Git LFS）、gpg 签名的写操作都可能远超 15s，
@@ -442,23 +442,24 @@
   // Local History 与模板列表是本地只读，归 IDEMPOTENT。
   var PATIENT = /^(acp:|agent:|dialog:|wordExport:|orca:|toolchain:probe|typst:(compile|resolve|lsp:start|preview:prepare|tinymist:(install|remove))|terminal:spawn|update:check|git:(fetch|fetchQuiet|push|sync|publish|combine|clone)|git:(finishCombine|cancelCombine|cancelClone|keepSide|commit|restore|switch|stage|unstage|discard|init|trustRepo|setIdentity|addRemote)$|zotero:|doi:|templates:(universeIndex|universeThumbnail|universeUnpack)$)/;
   var IDEMPOTENT = /^(fs:(read|stat|tree|treeScan|scan|probe|search|realRelative)|settings:get|window:bootstrap|shell:revealItem|terminal:available|typst:(packageFiles|tinymist:status)|acp:(detect|chats|config)|agent:(detect|listSkills|listPlugins|modelInfo|permissionGet|mcpList|zoteroToken)|git:(status|show|showAt|fileAt|log|fileLog|changesIn|changesSince|branches|remotes|identity|restoreInTheWay|recheck)|history:(list|read|all|usage)$|templates:(list|survey)$|debug:log)/;
+  var pendingReads = new Map();
   function invoke(fn) {
     var args = Array.prototype.slice.call(arguments, 1);
+    var body = JSON.stringify({ fn: fn, args: args });
     var patient = PATIENT.test(fn);
     var mayRetry = IDEMPOTENT.test(fn);
-    var attempt = function (n) {
-      var ctrl = !patient && typeof AbortController === 'function' ? new AbortController() : null;
-      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 15000) : null;
-      var p = fetchOnce(fn, args, ctrl ? ctrl.signal : undefined);
-      if (timer) p = p.finally(function () { clearTimeout(timer); });
-      return p.catch(function (e) {
-        if (n > 0 && mayRetry && (e && (e.name === 'AbortError' || String(e).indexOf('Failed to fetch') >= 0))) {
-          return attempt(n - 1);
-        }
-        throw e;
-      });
-    };
-    return attempt(1).then(function (r) {
+    var readOnly = (mayRetry && fn !== 'shell:revealItem' && fn !== 'debug:log') ||
+      /^(doi:|zotero:(probe|search)$|templates:(universeIndex|universeThumbnail)$)/.test(fn);
+    if (readOnly && pendingReads.has(body)) return pendingReads.get(body);
+    var ctrl = !patient && typeof AbortController === 'function' ? new AbortController() : null;
+    var signal = ctrl ? ctrl.signal : undefined;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, readOnly ? 30000 : 15000) : null;
+    var result = fetchOnce(body, signal).catch(function (e) {
+      if (mayRetry && !(signal && signal.aborted) && String(e).indexOf('Failed to fetch') >= 0) {
+        return fetchOnce(body, signal);
+      }
+      throw e;
+    }).then(function (r) {
       if (r && r.ok) return r.value;
       var message = (r && r.error) || 'Unknown error';
       // 宿主没有这个通道 = 界面比宿主新（宿主代码要重启 Orca 或重新加载插件才换）。
@@ -471,7 +472,12 @@
       }
       // 裸错误文本：渲染端的 ipc() 会再剥一次 "Error invoking remote method" 前缀
       throw new Error(message);
+    }).finally(function () {
+      if (ctrl) clearTimeout(timer);
+      if (readOnly) pendingReads.delete(body);
     });
+    if (readOnly) pendingReads.set(body, result);
+    return result;
   }
 
   // ---- SSE 总线：一条流扇出成多个 onX ----
@@ -479,18 +485,29 @@
   var bus = null;
   var connected = false;
   var resolveBusReady = null;
-  var busReady = new Promise(function (r) {
-    resolveBusReady = r;
-  });
+  var busReady;
+  function resetBusReady() {
+    busReady = new Promise(function (r) { resolveBusReady = r; });
+  }
+  resetBusReady();
   function ensureBus() {
     if (bus || typeof EventSource === 'undefined') return bus;
-    bus = new EventSource('/typwriter/api/events', { withCredentials: true });
-    bus.addEventListener('open', function () {
+    var source = new EventSource('/typwriter/api/events', { withCredentials: true });
+    bus = source;
+    source.addEventListener('open', function () {
+      if (bus !== source) return;
       connected = true;
-      if (resolveBusReady) resolveBusReady(true);
+      resolveBusReady(true);
     });
-    bus.addEventListener('error', function () {
+    source.addEventListener('error', function () {
+      if (bus !== source) return;
+      // 重连期间保留同一个未决 Promise，避免后续 error 丢掉已经在等的调用。
+      if (connected) resetBusReady();
       connected = false;
+      if (source.readyState === 2) bus = null; // CLOSED 不会自动重连，下次用到时重建
+    });
+    Object.keys(listeners).forEach(function (channel) {
+      source.addEventListener(channel, listeners[channel].dispatch);
     });
     return bus;
   }
@@ -500,40 +517,42 @@
   function busReadyOrTimeout() {
     if (connected) return Promise.resolve(true);
     ensureBus();
+    var timer;
     return Promise.race([
       busReady,
       new Promise(function (r) {
-        setTimeout(function () {
+        timer = setTimeout(function () {
           r(false);
         }, 3000);
       })
-    ]);
+    ]).finally(function () { clearTimeout(timer); });
   }
   function on(channel, cb) {
     var b = ensureBus();
     if (!b) return function () {};
-    var set = listeners[channel];
-    if (!set) {
-      set = listeners[channel] = new Set();
-      b.addEventListener(channel, function (e) {
+    var entry = listeners[channel];
+    if (!entry) {
+      entry = listeners[channel] = { callbacks: new Set() };
+      entry.dispatch = function (e) {
         var payload;
         try {
           payload = JSON.parse(e.data);
         } catch (err) {
           return;
         }
-        set.forEach(function (fn) {
+        entry.callbacks.forEach(function (fn) {
           try {
             fn(payload);
           } catch (err) {
             console.error('[typwriter] listener failed', err);
           }
         });
-      });
+      };
+      b.addEventListener(channel, entry.dispatch);
     }
-    set.add(cb);
+    entry.callbacks.add(cb);
     return function () {
-      set.delete(cb);
+      entry.callbacks.delete(cb);
     };
   }
 
@@ -1690,7 +1709,13 @@
       return invoke('templates:universeIndex');
     },
     universeThumbnail: function (name, version) {
-      return invoke('templates:universeThumbnail', { name: name, version: version });
+      return invoke('templates:universeThumbnail', { name: name, version: version }).then(function (result) {
+        if (!result || !result.ok || !result.bytes || typeof result.bytes.base64 !== 'string') return result;
+        var raw = atob(result.bytes.base64);
+        var bytes = new Uint8Array(raw.length);
+        for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        return Object.assign({}, result, { bytes: bytes });
+      });
     },
     // 下载一个 Universe 模板并复制进暂存目录 -> { entryPath }
     universeUnpack: function (name, version, dir) {
@@ -1918,15 +1943,26 @@
         }
         var settled = false; // 已经把 cancel() 交给调用方
         var closed = false; // 干净收场：是我们自己关的
+        var connectTimer = setTimeout(function () {
+          fail(tr('sessionTimeout', { sec: DEFAULT_TIMEOUT_MS / 1000, ep: 'follow' }));
+        }, DEFAULT_TIMEOUT_MS);
+        function ready() {
+          if (settled) return;
+          clearTimeout(connectTimer);
+          settled = true;
+          dbg('session follow open');
+          resolve(cancel);
+        }
         function cancel() {
+          if (closed) return;
+          clearTimeout(connectTimer);
           closed = true;
           es.close();
         }
         function fail(message) {
           if (closed) return;
           // 不留给浏览器自动重连：新流会从头重放 snapshot，面板里就是成倍的历史
-          closed = true;
-          es.close();
+          cancel();
           var err = new Error(message);
           dbg('session follow FAIL ' + message);
           if (!settled) {
@@ -1935,21 +1971,14 @@
           }
           if (handlers.onError) handlers.onError(err);
         }
-        es.addEventListener('open', function () {
-          if (settled) return;
-          settled = true;
-          dbg('session follow open');
-          resolve(cancel);
-        });
+        es.addEventListener('open', ready);
         es.addEventListener('frame', function (ev) {
+          if (closed) return;
           var frame;
           try { frame = JSON.parse(ev.data); } catch (e) {
             return;
           }
-          if (!settled) {
-            settled = true;
-            resolve(cancel);
-          }
+          ready();
           if (!handlers.onFrame) return;
           try {
             handlers.onFrame(frame);
@@ -2064,6 +2093,7 @@
   var agentPill = null;
   var agentPillMode = ''; // 'header'：插在面板 header 里；'float'：认不出面板结构时浮在面板角上的兜底
   var agentPillFrame = 0;
+  var agentPillPoll = null;
   var agentPillCollapsed = false;
   var agentWatch = null;
   var agentResizeObs = null;
@@ -2528,20 +2558,41 @@
   function scheduleAgentPillSync() {
     if (agentPillFrame) return;
     // 合并到下一帧：聊天流式输出时 DOM 每帧都在变，不能每变一次就量一遍
-    agentPillFrame = window.requestAnimationFrame ? window.requestAnimationFrame(syncAgentPill) : setTimeout(syncAgentPill, 50);
+    function run() {
+      agentPillFrame = 0;
+      syncAgentPill();
+    }
+    agentPillFrame = window.requestAnimationFrame ? window.requestAnimationFrame(run) : setTimeout(run, 50);
+  }
+
+  function resizeAgentPanel() {
+    scheduleAgentPillSync();
+    dockDiffBar();
   }
 
   function watchAgentPanel() {
-    if (agentWatch) return;
+    if (agentWatch || agentPillPoll !== null) return;
     agentWatch = typeof MutationObserver === 'function' ? new MutationObserver(scheduleAgentPillSync) : null;
     if (agentWatch) agentWatch.observe(document.documentElement, { childList: true, subtree: true });
-    else setInterval(syncAgentPill, 1500); // 没有 MutationObserver 就退到轮询
-    window.addEventListener('resize', function () {
-      scheduleAgentPillSync();
-      dockDiffBar();
-    });
+    else agentPillPoll = setInterval(syncAgentPill, 1500); // 没有 MutationObserver 就退到轮询
+    window.addEventListener('resize', resizeAgentPanel);
     syncAgentPill();
   }
+
+  window.addEventListener('pagehide', function () {
+    if (agentWatch) agentWatch.disconnect();
+    agentWatch = null;
+    if (agentPillPoll !== null) clearInterval(agentPillPoll);
+    agentPillPoll = null;
+    if (agentPillFrame) {
+      if (window.cancelAnimationFrame) window.cancelAnimationFrame(agentPillFrame);
+      else clearTimeout(agentPillFrame);
+      agentPillFrame = 0;
+    }
+    unwatchHeaderSize();
+    window.removeEventListener('resize', resizeAgentPanel);
+  });
+  window.addEventListener('pageshow', watchAgentPanel);
 
   // ---- 本轮 Diff ----
   /** 宿主的 diff 可能直接给，也可能包在 { diff } 里（turnDiff 接口的信封）；统一成 { sessionId, turnId, files } */
