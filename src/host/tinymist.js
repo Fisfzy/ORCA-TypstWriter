@@ -123,12 +123,46 @@ async function assetsOf(repo, tag, signal) {
 	signal.throwIfAborted();
 	const key = `${repo}@${tag}`;
 	if (releaseAssets.has(key)) return releaseAssets.get(key);
-	const res = await fetch(`https://api.github.com/repos/${repo}/releases/tags/v${tag}`, {
-		signal,
-		headers: { accept: 'application/vnd.github+json', 'user-agent': 'orca-typwriter' }
-	});
-	if (!res.ok) throw new Error(`release ${repo} v${tag}: HTTP ${res.status}`);
-	const json = await res.json();
+	const url = `https://api.github.com/repos/${repo}/releases/tags/v${tag}`;
+	let json = null;
+	// 优先走 curl：跟随系统代理（macOS/Windows），避免 GUI 启动的 worker 里 Node fetch 直连卡死
+	if (await hasCurl(signal)) {
+		try {
+			const raw = await runTool(
+				'curl',
+				[
+					'-L',
+					'--fail',
+					'--silent',
+					'--show-error',
+					'--connect-timeout',
+					'10',
+					'--max-time',
+					'20',
+					'-H',
+					'accept: application/vnd.github+json',
+					'-H',
+					'user-agent: orca-typwriter',
+					url
+				],
+				signal,
+				25_000,
+				2 * 1024 * 1024
+			);
+			json = JSON.parse(raw);
+		} catch {
+			signal.throwIfAborted();
+		}
+	}
+	if (!json) {
+		const timeoutSignal = AbortSignal.any ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : signal;
+		const res = await fetch(url, {
+			signal: timeoutSignal,
+			headers: { accept: 'application/vnd.github+json', 'user-agent': 'orca-typwriter' }
+		});
+		if (!res.ok) throw new Error(`release ${repo} v${tag}: HTTP ${res.status}`);
+		json = await res.json();
+	}
 	const assets = (json.assets || []).map((a) => ({ name: a.name, url: a.browser_download_url, size: a.size }));
 	releaseAssets.set(key, assets);
 	return assets;
@@ -201,11 +235,12 @@ async function download(url, dest, { signal, onProgress, total }) {
 }
 
 // 取消和超时都等到 close 再返回，避免清理临时目录时子进程仍在写文件。
-function runTool(command, args, signal, timeoutMs) {
+function runTool(command, args, signal, timeoutMs, maxOutput = 8192) {
 	signal.throwIfAborted();
 	return new Promise((resolve, reject) => {
 		const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 		let output = '';
+		let stdoutBytes = 0;
 		let failure;
 		const stop = (error) => {
 			if (failure) return;
@@ -218,9 +253,21 @@ function runTool(command, args, signal, timeoutMs) {
 		};
 		const abort = () => stop(signal.reason);
 		const timer = setTimeout(() => stop(new Error(`${command} timed out`)), timeoutMs);
-		const capture = (chunk) => { output = (output + chunk).slice(-8192); };
+		const capture = (chunk, isStdout) => {
+			if (isStdout && maxOutput > 8192) {
+				stdoutBytes += chunk.length;
+				if (stdoutBytes > maxOutput) {
+					stop(new Error(`${command} output exceeded ${maxOutput} bytes`));
+					return;
+				}
+				output += chunk;
+				return;
+			}
+			output = (output + chunk).slice(-8192);
+		};
+		child.stdout?.on('data', (chunk) => capture(chunk, true));
+		child.stderr?.on('data', (chunk) => capture(chunk, false));
 		for (const stream of [child.stdout, child.stderr]) {
-			stream?.on('data', capture);
 			stream?.on('error', stop);
 		}
 		child.on('error', (error) => { failure ??= error; });
@@ -247,7 +294,7 @@ async function hasCurl(signal) {
 }
 
 async function downloadViaCurl(url, dest, { signal, onProgress, total }) {
-	const args = ['-L', '--fail', '--silent', '--show-error', '--retry', '3', '--retry-delay', '2', '-C', '-', '-o', dest, url];
+	const args = ['-L', '--fail', '--silent', '--show-error', '--connect-timeout', '15', '--retry', '3', '--retry-delay', '2', '-C', '-', '-o', dest, url];
 	// curl 的进度在 stderr 上是一堆 \r，不如直接看落盘大小：稳定、也不依赖版本
 	let active = true;
 	const tick = setInterval(() => {

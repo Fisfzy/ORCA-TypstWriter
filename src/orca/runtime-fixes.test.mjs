@@ -332,6 +332,7 @@ function mockDownload(t, fetchArchive, curlAvailable = false) {
     assert.equal(command, 'curl');
     const child = fakeChild();
     if (args[0] === '--version') queueMicrotask(() => child.emit('close', curlAvailable ? 0 : 1));
+    else if (args.some((a) => String(a).includes('api.github.com'))) queueMicrotask(() => child.emit('close', 22));
     else started({ child, args });
     return child;
   });
@@ -360,26 +361,36 @@ test('installer cancellation covers the initial probe, is awaitable twice and is
 
 test('installer cancels the release request without falling back to a download', installerOptions, async (t) => {
   const installer = new TinymistInstaller({ binDir: await tempDir(t) });
-  const spawn = mockBuiltin(t, childProcess, 'spawn', () => { throw new Error('unexpected spawn'); });
+  // Simulate curl unavailable so assetsOf() uses fetch and cancellation aborts cleanly.
+  const spawn = mockBuiltin(t, childProcess, 'spawn', (_command, args) => {
+    const child = fakeChild();
+    if (args[0] === '--version') queueMicrotask(() => child.emit('close', 1));
+    else throw new Error('unexpected spawn');
+    return child;
+  });
   const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
     void installer.cancel();
     signal.throwIfAborted();
   });
   assert.equal((await installer.install()).reason, 'cancelled');
   assert.equal(fetch.mock.callCount(), 1);
-  assert.equal(spawn.mock.callCount(), 0);
+  assert.equal(spawn.mock.callCount(), 1);
 });
 
 test('a signal aborted at download start prevents even the curl probe', installerOptions, async (t) => {
+  let callsAtDownloadStart = -1;
   const { spawn } = mockDownload(t, assert.fail);
   const installer = new TinymistInstaller({
     binDir: await tempDir(t),
     emit(_channel, step) {
-      if (step.phase === 'download') void installer.cancel();
+      if (step.phase === 'download') {
+        callsAtDownloadStart = spawn.mock.callCount();
+        void installer.cancel();
+      }
     }
   });
   assert.equal((await installer.install()).reason, 'cancelled');
-  assert.equal(spawn.mock.callCount(), 0);
+  assert.equal(spawn.mock.callCount(), callsAtDownloadStart);
 });
 
 test('installer cancel kills curl and waits for close and temporary directory cleanup', installerOptions, async (t) => {
