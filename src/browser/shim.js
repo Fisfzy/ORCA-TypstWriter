@@ -1892,7 +1892,9 @@
       var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
       var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, limit) : null;
       var t0 = Date.now();
-      dbg('session ' + endpoint + ' ->');
+      // 常规跟踪每条都要单独 POST；只在显式诊断时开启，失败始终上报。
+      var trace = window.__TYPWRITER_SESSION_TRACE__ === true;
+      if (trace) dbg('session ' + endpoint + ' ->');
       return fetch(SESSION_API + endpoint, {
         method: 'POST',
         credentials: 'same-origin',
@@ -1909,7 +1911,7 @@
             throw new Error(tr('sessionNonJson', { ep: endpoint, status: x.status }));
           }
           if (env && env.ok) {
-            dbg('session ' + endpoint + ' ok ' + (Date.now() - t0) + 'ms');
+            if (trace) dbg('session ' + endpoint + ' ok ' + (Date.now() - t0) + 'ms');
             return env.value;
           }
           var err = env && env.error;
@@ -1952,7 +1954,7 @@
           if (settled) return;
           clearTimeout(connectTimer);
           settled = true;
-          dbg('session follow open');
+          if (window.__TYPWRITER_SESSION_TRACE__ === true) dbg('session follow open');
           resolve(cancel);
         }
         function cancel() {
@@ -2021,18 +2023,34 @@
       page: function (sessionId, maxMessages) {
         return sessionCall('page', { sessionId: sessionId, maxMessages: maxMessages || 200 });
       },
-      // 下面三个只做转发，结果原样交还调用方；当前代理的名字顺带记下来（见 setActiveAgent）
-      modelCatalog: function () {
+      // 胶囊与写作台共用同一次请求。显式刷新跳过已完成的缓存，仍合并在途请求。
+      modelCatalog: function (opts) {
+        if (canReuseCatalog(opts && opts.refresh)) return agentCatalog.promise;
         var askedAt = Date.now();
-        return sessionCall('modelCatalog', {}).then(function (catalog) {
+        var entry = { expiresAt: 0 };
+        agentCatalog = entry;
+        entry.promise = sessionCall('modelCatalog', {}).then(function (catalog) {
+          // 切换代理后，旧请求仍交还原调用方，但不再更新新代理的缓存或界面。
+          if (agentCatalog !== entry) return catalog;
+          if (!catalog || catalog.ok === false) {
+            catalogFailed(entry);
+            return catalog;
+          }
           rememberCatalog(catalog, askedAt);
+          entry.expiresAt = Date.now() + CATALOG_TTL_MS;
+          agentRetryAt = 0;
           return catalog;
+        }).catch(function (err) {
+          catalogFailed(entry);
+          throw err;
         });
+        return entry.promise;
       },
       selectModel: function (sessionId, selection) {
         // 记下这次选的代理：宿主随后广播的 orca:agent-changed 如果就是它，那是回声，不用再切一遍
         var picked = selection && selection.provider ? String(selection.provider) : '';
         if (picked) {
+          if (picked !== agentProvider) invalidateAgentCatalog();
           lastSelectProvider = picked;
           lastSelectAt = Date.now();
         }
@@ -2085,8 +2103,8 @@
   // 界面不改 Svelte 的节点：代理切换胶囊只是往 AGENT 面板的 header 里插一个自己的节点，其余都是 body 下的浮层；
   // 宿主没有对应通道时（turnDiff 等）这些入口自己收场，写作台本身不受影响。
   var agentGroups = []; // modelCatalog 的 groups：[{ id, name, models }]
-  var agentLoaded = false; // 目录拿到过（空数组也算）
-  var agentLoading = false;
+  var CATALOG_TTL_MS = 30000;
+  var agentCatalog = null; // { promise, expiresAt }，expiresAt 为 0 表示请求尚未完成
   var agentRetryAt = 0; // 上次拿目录失败后，这个时刻之前不再重试
   var agentProvider = ''; // 当前代理的 provider
   var agentName = ''; // 当前代理的显示名
@@ -2097,7 +2115,10 @@
   var agentPillFrame = 0;
   var agentPillPoll = null;
   var agentPillCollapsed = false;
+  var AGENT_INPUT = 'textarea[aria-autocomplete="list"]';
+  var agentInput = null;
   var agentWatch = null;
+  var agentWatchRoot = null;
   var agentResizeObs = null;
   var agentResizeTarget = null;
   var turnDiff = null; // 最近一轮：{ sessionId, turnId, files: [...] }
@@ -2221,8 +2242,10 @@
   }
 
   /** 记住当前代理：写全局显示名（面板标题读它），面板里的胶囊跟着换 */
-  function setActiveAgent(provider, hint) {
-    if (provider) agentProvider = String(provider);
+  function setActiveAgent(provider, hint, fromCatalog) {
+    var next = provider ? String(provider) : agentProvider;
+    if (!fromCatalog && (next !== agentProvider || (hint && String(hint) !== agentName))) invalidateAgentCatalog();
+    agentProvider = next;
     agentName = agentNameOf(agentProvider, hint);
     window.__TYPWRITER_ACTIVE_AGENT_NAME__ = agentName;
     // 面板标题的派生值只在 ry.name 变化时重算，所以这里替写作台把名字推进去；写不进去就等下一次 state 事件
@@ -2237,29 +2260,34 @@
     refreshAgentPill();
   }
 
+  function canReuseCatalog(refresh) {
+    return agentCatalog && (!agentCatalog.expiresAt || (!refresh && Date.now() < agentCatalog.expiresAt));
+  }
+
+  function invalidateAgentCatalog() {
+    agentCatalog = null;
+    agentRetryAt = 0;
+  }
+
+  function catalogFailed(entry) {
+    if (entry !== agentCatalog) return;
+    agentCatalog = null;
+    agentRetryAt = Date.now() + 30000;
+  }
+
   /** modelCatalog 的结果：分组留给下拉框；「当前代理」只在这次请求不比最近一次切换旧的时候才认 */
   function rememberCatalog(catalog, askedAt) {
-    agentLoaded = true;
     if (catalog && Array.isArray(catalog.groups) && catalog.groups.length) agentGroups = catalog.groups;
     else if (catalog && Array.isArray(catalog.agents)) agentGroups = catalog.agents;
     if (catalog && catalog.default && catalog.default.provider && askedAt >= lastSelectAt) {
-      setActiveAgent(catalog.default.provider);
-    }
+      setActiveAgent(catalog.default.provider, null, true);
+    } else refreshAgentPill();
   }
 
-  /** 胶囊要列代理时才去拿目录：拿过一次就不再拿，失败 30s 内不重试（每次都是一串 orca CLI） */
+  /** 只有胶囊自动加载时才退避 30s，写作台主动重试不受限制。 */
   function loadAgentCatalog() {
-    if (agentLoaded || agentLoading || Date.now() < agentRetryAt || !window.texpileSession) return;
-    agentLoading = true;
-    window.texpileSession.modelCatalog().then(
-      function () {
-        agentLoading = false;
-      },
-      function () {
-        agentLoading = false;
-        agentRetryAt = Date.now() + 30000;
-      }
-    );
+    if (canReuseCatalog() || Date.now() < agentRetryAt || !window.texpileSession) return;
+    window.texpileSession.modelCatalog().catch(function () {});
   }
 
   // 宿主没有这个通道 = 界面比宿主新：和 invoke 里一样，把原因和办法说清楚
@@ -2435,7 +2463,27 @@
     placeAgentPill();
   }
 
-  /** 胶囊在 header 里占多宽：标题至少留 84px，放不下就把下拉框收成一个图标 */
+  /** 插入胶囊前就算好宽度：给标题留 84px，按插入后的子节点数算间距。 */
+  function measureAgentSpace(header) {
+    var kids = header.children;
+    var fixed = 0;
+    var gaps = kids.length;
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      // 第一个子节点是图标，按钮各占一块；标题块是 flex-1，不算固定宽度。
+      if (k === agentPill) gaps--;
+      else if (i === 0 || k.tagName === 'BUTTON') fixed += k.getBoundingClientRect().width;
+    }
+    var cs = getComputedStyle(header);
+    return header.clientWidth -
+      (parseFloat(cs.paddingLeft) || 0) -
+      (parseFloat(cs.paddingRight) || 0) -
+      fixed -
+      (parseFloat(cs.columnGap) || 8) * gaps -
+      84;
+  }
+
+  /** 只用最近一次测量值，更新选项、语言或折叠状态后不用再读布局。 */
   function placeAgentPill() {
     var pill = agentPill;
     if (!pill) return;
@@ -2446,23 +2494,8 @@
       compact = agentPillCollapsed;
       showInfo = !compact;
       select.style.maxWidth = '';
-    } else if (pill.parentNode) {
-      var header = pill.parentNode;
-      var kids = header.children;
-      var fixed = 0;
-      for (var i = 0; i < kids.length; i++) {
-        var k = kids[i];
-        // 第一个子节点是图标，按钮各占一块；标题块是 flex-1，宽度本来就是「剩下的」，不算
-        if (k !== pill && (i === 0 || k.tagName === 'BUTTON')) fixed += k.getBoundingClientRect().width;
-      }
-      var cs = getComputedStyle(header);
-      var avail =
-        header.clientWidth -
-        (parseFloat(cs.paddingLeft) || 0) -
-        (parseFloat(cs.paddingRight) || 0) -
-        fixed -
-        (parseFloat(cs.columnGap) || 8) * (kids.length - 1) -
-        84;
+    } else {
+      var avail = pill.__twAvailable;
       if (!pill.__twSelectable) {
         // 只剩信息按钮
         compact = avail < 30;
@@ -2492,12 +2525,7 @@
   /** 面板被拖宽/拖窄时 header 的子节点不变、没有 DOM 变更可听，只能盯它的尺寸 */
   function watchHeaderSize(header) {
     if (typeof ResizeObserver !== 'function') return;
-    if (!agentResizeObs) {
-      agentResizeObs = new ResizeObserver(function () {
-        placeAgentPill();
-        dockDiffBar();
-      });
-    }
+    if (!agentResizeObs) agentResizeObs = new ResizeObserver(scheduleAgentPillSync);
     if (agentResizeTarget !== header) {
       unwatchHeaderSize();
       agentResizeTarget = header;
@@ -2505,26 +2533,94 @@
     }
   }
 
-  /**
-   * AGENT 面板的输入框是页面上唯一的 textarea[aria-autocomplete="list"]（与界面语言无关）。
-   * 面板在：胶囊挂进去；面板关：header 里的胶囊跟着 header 一起没了，浮着的那个自己收。
-   */
+  // 面板未挂载时只检查新插入的节点（包括整棵插入的面板）和输入框属性。
+  function addsAgentInput(record) {
+    if (record.type === 'attributes') return record.target.matches(AGENT_INPUT);
+    for (var i = 0; i < record.addedNodes.length; i++) {
+      var node = record.addedNodes[i];
+      if (node.nodeType !== 1) continue;
+      if (node.matches(AGENT_INPUT) || (node.firstElementChild && node.querySelector(AGENT_INPUT))) return true;
+    }
+    return false;
+  }
+
+  function agentMutations(records) {
+    if (!agentWatchRoot) return;
+    if (!agentInput) {
+      if (records.some(addsAgentInput)) scheduleAgentPillSync();
+      return;
+    }
+    if (!agentInput.isConnected || !agentWatchRoot.isConnected) {
+      agentWatchRoot = null;
+      scheduleAgentPillSync();
+      return;
+    }
+    for (var i = 0; i < records.length; i++) {
+      var r = records[i];
+      if (!agentWatchRoot.contains(r.target)) {
+        // 祖先整体移位时输入框可能仍然连接着，下一帧重新绑定祖先链。
+        for (var j = 0; j < r.removedNodes.length; j++) {
+          if (r.removedNodes[j].contains(agentWatchRoot)) {
+            agentWatchRoot = null;
+            scheduleAgentPillSync();
+            return;
+          }
+        }
+        continue;
+      }
+      // 忽略胶囊自身插入和重建选项引发的变更。
+      if (agentPill && agentPill.contains(r.target)) continue;
+      if (r.addedNodes.length === 1 && r.addedNodes[0] === agentPill && !r.removedNodes.length) continue;
+      scheduleAgentPillSync();
+      return;
+    }
+  }
+
+  function observeAgentRoot(root) {
+    if (!agentWatch || root === agentWatchRoot) return;
+    agentWatch.disconnect();
+    agentWatchRoot = root;
+    agentWatch.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-autocomplete'] });
+    // 只浅听各级祖先是否移除了面板，文件树、编辑器等兄弟子树不在监听范围内。
+    for (var parent = root.parentElement; parent; parent = parent.parentElement) {
+      agentWatch.observe(parent, { childList: true });
+    }
+  }
+
+  /** 先读完 header、浮动胶囊和 Diff 条的布局，再统一更新 DOM。 */
   function syncAgentPill() {
     try {
-      var ta = document.querySelector('textarea[aria-autocomplete="list"]');
+      if (!agentInput || !agentInput.isConnected || !agentInput.matches(AGENT_INPUT)) {
+        agentInput = document.querySelector(AGENT_INPUT);
+      }
+      var ta = agentInput;
+      var aside = ta && ta.closest ? ta.closest('aside') : null;
+      observeAgentRoot(aside || ta || document.documentElement);
+      var header = null;
+      if (aside) {
+        header = agentResizeTarget && agentResizeTarget.isConnected && agentResizeTarget.parentNode === aside
+          ? agentResizeTarget
+          : aside.querySelector(':scope > header') || aside.querySelector('header');
+      }
+      var available = header ? measureAgentSpace(header) : 0;
+      var rect = aside && (!header || (diffBar && diffBar.isConnected)) ? aside.getBoundingClientRect() : null;
+      var box = ta && !header ? rect || ta.getBoundingClientRect() : null;
+      var viewportWidth = rect || box ? window.innerWidth : 0;
+
+      dockDiffBar(rect, viewportWidth);
       var pill = agentPill;
       var alive = Boolean(pill && pill.isConnected);
-      if (!ta) {
-        if (alive && agentPillMode === 'float') pill.remove();
+      if (!ta || !alive) {
+        // 面板可能原样挂回去，连同已脱离文档的旧胶囊也要清掉。
+        if (pill) pill.remove();
         agentPill = null;
         agentPillMode = '';
         unwatchHeaderSize();
-        return;
+        if (!ta) return;
+        agentPill = pill = buildAgentPill();
       }
-      if (!alive) agentPill = pill = buildAgentPill();
-      var aside = ta.closest ? ta.closest('aside') : null;
-      var header = aside && aside.querySelector ? aside.querySelector(':scope > header') || aside.querySelector('header') : null;
       if (header) {
+        pill.__twAvailable = available;
         if (pill.parentNode !== header) {
           // 插在关闭按钮前：Svelte 只往自己的锚点前插节点，而那些锚点都在关闭按钮之前，撞不上
           var buttons = header.querySelectorAll(':scope > button');
@@ -2545,20 +2641,19 @@
           unwatchHeaderSize();
         }
         if (pill.parentNode !== document.body) document.body.appendChild(pill);
-        var box = (aside || ta).getBoundingClientRect();
         pill.style.top = Math.max(8, box.top + 8) + 'px';
-        pill.style.right = Math.max(8, window.innerWidth - box.right + 12) + 'px';
+        pill.style.right = Math.max(8, viewportWidth - box.right + 12) + 'px';
       }
       refreshAgentPill();
-      loadAgentCatalog();
-      dockDiffBar();
+      // 已挂载的菜单不因拖动面板或流式输出定期重拉。重新挂载或目录失效时再检查缓存。
+      if (!alive || !agentCatalog) loadAgentCatalog();
     } catch (e) {
       /* 界面画不出来不影响切换本身 */
     }
   }
 
   function scheduleAgentPillSync() {
-    if (agentPillFrame) return;
+    if (agentPillFrame || (!agentWatch && agentPillPoll === null)) return;
     // 合并到下一帧：聊天流式输出时 DOM 每帧都在变，不能每变一次就量一遍
     function run() {
       agentPillFrame = 0;
@@ -2567,23 +2662,19 @@
     agentPillFrame = window.requestAnimationFrame ? window.requestAnimationFrame(run) : setTimeout(run, 50);
   }
 
-  function resizeAgentPanel() {
-    scheduleAgentPillSync();
-    dockDiffBar();
-  }
-
   function watchAgentPanel() {
     if (agentWatch || agentPillPoll !== null) return;
-    agentWatch = typeof MutationObserver === 'function' ? new MutationObserver(scheduleAgentPillSync) : null;
-    if (agentWatch) agentWatch.observe(document.documentElement, { childList: true, subtree: true });
+    if (typeof MutationObserver === 'function') agentWatch = new MutationObserver(agentMutations);
     else agentPillPoll = setInterval(syncAgentPill, 1500); // 没有 MutationObserver 就退到轮询
-    window.addEventListener('resize', resizeAgentPanel);
+    window.addEventListener('resize', scheduleAgentPillSync);
     syncAgentPill();
   }
 
   window.addEventListener('pagehide', function () {
     if (agentWatch) agentWatch.disconnect();
     agentWatch = null;
+    agentWatchRoot = null;
+    agentInput = null;
     if (agentPillPoll !== null) clearInterval(agentPillPoll);
     agentPillPoll = null;
     if (agentPillFrame) {
@@ -2592,7 +2683,7 @@
       agentPillFrame = 0;
     }
     unwatchHeaderSize();
-    window.removeEventListener('resize', resizeAgentPanel);
+    window.removeEventListener('resize', scheduleAgentPillSync);
   });
   window.addEventListener('pageshow', watchAgentPanel);
 
@@ -2877,22 +2968,15 @@
   }
 
   /** AGENT 面板开着时，条子停到面板左边的编辑区右下角——别盖住输入框和发送按钮 */
-  function dockDiffBar() {
+  function dockDiffBar(rect, viewportWidth) {
     var bar = diffBar;
     if (!bar || !bar.isConnected) return;
-    try {
-      var ta = document.querySelector('textarea[aria-autocomplete="list"]');
-      var panel = ta && ta.closest ? ta.closest('aside') : null;
-      var rect = panel ? panel.getBoundingClientRect() : null;
-      if (rect && rect.width > 0 && rect.left > 360) {
-        bar.style.right = Math.max(18, window.innerWidth - rect.left + 12) + 'px';
-        bar.style.maxWidth = Math.min(440, rect.left - 30) + 'px';
-      } else {
-        bar.style.right = '';
-        bar.style.maxWidth = '';
-      }
-    } catch (e) {
-      /* ignore */
+    if (rect && rect.width > 0 && rect.left > 360) {
+      bar.style.right = Math.max(18, viewportWidth - rect.left + 12) + 'px';
+      bar.style.maxWidth = Math.min(440, rect.left - 30) + 'px';
+    } else {
+      bar.style.right = '';
+      bar.style.maxWidth = '';
     }
   }
 
@@ -2914,7 +2998,7 @@
       btn.disabled = reverting;
       btn.textContent = tr('revertTurn');
     }
-    dockDiffBar();
+    scheduleAgentPillSync();
   }
 
   function dismissTurnDiff() {
