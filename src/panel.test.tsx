@@ -1,4 +1,5 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing';
+import { setImmediate } from 'node:timers/promises';
 import * as panelModule from './panel';
 import type { TypwriterStatus, WordDoctorResult } from './protocol';
 
@@ -29,6 +30,14 @@ const sampleStatus = {
     tinymist: { available: true, path: '/bin/tinymist', source: 'managed', version: 'tinymist 0.15.12' },
     typst: { available: true, path: '/bin/typst', version: 'typst 0.15.1' },
     l2wordBundled: true
+  }
+};
+
+const missingTinymist: TypwriterStatus = {
+  ...sampleStatus,
+  toolchain: {
+    ...sampleStatus.toolchain,
+    tinymist: { available: false, path: null, source: null, version: null }
   }
 };
 
@@ -68,6 +77,110 @@ test('renders workbench status and opens workbench on button press', async () =>
   assert.equal(openCalls, 1);
   assert.deepEqual(panel.errors, []);
   assert.deepEqual(panel.refusals, []);
+});
+
+test('installs missing Tinymist directly from Workbench and clears the warning on success', async () => {
+  let installCalls = 0;
+  let installingDisabled: boolean | undefined;
+  const host = mockHost({
+    requests: {
+      'typwriter.status': missingTinymist,
+      'typwriter.installToolchain': async () => {
+        installCalls += 1;
+        // Let Orca draw the pending request before the mock returns the installed status.
+        await setImmediate();
+        installingDisabled = panel?.find({ role: 'button', text: 'Installing…' })?.disabled;
+        return { ok: true, status: sampleStatus };
+      }
+    }
+  });
+  panel = await mount(panelModule, { host });
+  assert.equal(panel.valueOf({ type: 'Tabs' }), 'workbench');
+  const warning = panel.find({ type: 'Callout', text: /live preview and compilation/i });
+  assert.equal(warning?.props.tone, 'warning');
+  assert.equal(warning?.props.title, 'Tinymist not found');
+  const install = { role: 'button', text: 'Install Tinymist & Typst' };
+  assert.equal(panel.find(install)?.disabled, false);
+  await panel.press(install);
+  assert.equal(installCalls, 1);
+  assert.equal(installingDisabled, true);
+  assert.equal(panel.valueOf({ type: 'Tabs' }), 'workbench');
+  assert.equal(panel.find({ type: 'Callout', text: /live preview and compilation/i }), null);
+  assert.equal(panel.find(install), null);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+  assert.deepEqual(panel.warnings, []);
+});
+
+test('the Chinese Workbench warning links directly to Toolchain without installing', async () => {
+  const host = mockHost({ requests: { 'typwriter.status': missingTinymist } });
+  panel = await mount(panelModule, { host, locale: 'zh-CN' });
+  const warning = panel.find({ type: 'Callout', text: /实时预览和编译/ });
+  assert.equal(warning?.props.tone, 'warning');
+  assert.equal(warning?.props.title, '未找到 Tinymist');
+  assert.ok(panel.find({ role: 'button', text: '下载并安装 Tinymist 与 Typst' }));
+  await panel.press({ role: 'button', text: '工具链' });
+  assert.equal(panel.valueOf({ type: 'Tabs' }), 'toolchain');
+  assert.ok(panel.find({ type: 'KeyValue', text: /Tinymist 未安装/ }));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('available tools show their own localized sources beside the versions without a Workbench warning', async () => {
+  for (const [locale, managed, user, path] of [
+    ['en-US', 'Managed by plugin', 'Custom directory', 'System PATH'],
+    ['zh-CN', '插件托管', '自定义目录', '系统 PATH']
+  ]) {
+    const host = mockHost({ requests: { 'typwriter.status': sampleStatus } });
+    panel = await mount(panelModule, { host, locale });
+    assert.equal(panel.find({ type: 'Callout' }), null);
+    await panel.select({ type: 'Tabs' }, 'toolchain');
+    const { tinymist, typst } = sampleStatus.toolchain;
+    for (const [source, label, cliSource, cliLabel] of [
+      ['managed', managed, 'user', user],
+      ['user', user, 'path', path],
+      ['path', path, 'managed', managed]
+    ]) {
+      await panel.post('typwriter.state', {
+        ...sampleStatus,
+        toolchain: {
+          ...sampleStatus.toolchain,
+          tinymist: { ...tinymist, source },
+          typst: { ...typst, source: cliSource }
+        }
+      });
+      const card = panel.find({ type: 'KeyValue', text: /Tinymist/ });
+      assert.ok(card?.text.includes(`${tinymist.version} · ${label}`));
+      assert.ok(card?.text.includes(`${typst.version} · ${cliLabel}`));
+    }
+    assert.deepEqual(panel.errors, []);
+    assert.deepEqual(panel.refusals, []);
+    await panel.unmount();
+    panel = undefined;
+  }
+});
+
+test('Toolchain handles unknown or omitted sources and only suggests a fallback when Tinymist is available', async () => {
+  const { tinymist, typst } = sampleStatus.toolchain;
+  const host = mockHost({
+    requests: {
+      'typwriter.status': {
+        ...sampleStatus,
+        toolchain: { ...sampleStatus.toolchain, tinymist: { ...tinymist, source: 'unknown' } }
+      }
+    }
+  });
+  panel = await mount(panelModule, { host });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  const card = { type: 'KeyValue', text: /Tinymist/ };
+  assert.equal(panel.find(card)?.text, `Tinymist ${tinymist.version} Typst CLI ${typst.version}`);
+
+  const missing = { available: false, path: null, version: null };
+  await panel.post('typwriter.state', { ...sampleStatus, toolchain: { ...sampleStatus.toolchain, typst: missing } });
+  assert.ok(panel.find({ type: 'KeyValue', text: /falls back to tinymist/ }));
+  await panel.post('typwriter.state', { ...missingTinymist, toolchain: { ...missingTinymist.toolchain, typst: missing } });
+  assert.equal(panel.find(card)?.text, 'Tinymist Missing Typst CLI Missing');
+  assert.deepEqual(panel.errors, []);
 });
 
 /** The status after "Close Typwriter": the server is down, and nothing points at it any more. */

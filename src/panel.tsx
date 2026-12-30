@@ -31,11 +31,12 @@ import {
   type KeyValueItem,
   type PanelContext
 } from 'orca';
-import { t, type PanelMessageKey } from './i18n';
+import { resolvePanelLocale, t, type PanelMessageKey } from './i18n';
 import type {
   CompileResult,
   DeploySkillResult,
   OutlineResult,
+  ToolchainItem,
   TypwriterStatus,
   WordDoctorResult
 } from './protocol';
@@ -51,6 +52,44 @@ const skillDeployAtom = atom<DeploySkillResult | null>(null);
 function tr(key: PanelMessageKey): string {
   return t(env.locale, key);
 }
+
+const TOOLCHAIN_MESSAGES = {
+  en: {
+    title: 'Tinymist not found',
+    description: 'Live preview and compilation require Tinymist.',
+    managed: 'Managed by plugin',
+    user: 'Custom directory',
+    path: 'System PATH'
+  },
+  'zh-Hans': {
+    title: '未找到 Tinymist',
+    description: '实时预览和编译需要 Tinymist。',
+    managed: '插件托管',
+    user: '自定义目录',
+    path: '系统 PATH'
+  },
+  'zh-Hant': {
+    title: '找不到 Tinymist',
+    description: '即時預覽和編譯需要 Tinymist。',
+    managed: '外掛程式管理',
+    user: '自訂目錄',
+    path: '系統 PATH'
+  },
+  de: {
+    title: 'Tinymist fehlt',
+    description: 'Live-Vorschau und Kompilierung benötigen Tinymist.',
+    managed: 'Vom Plugin verwaltet',
+    user: 'Eigenes Verzeichnis',
+    path: 'System-PATH'
+  },
+  'pt-BR': {
+    title: 'Tinymist não encontrado',
+    description: 'A prévia ao vivo e a compilação exigem o Tinymist.',
+    managed: 'Gerenciado pelo plugin',
+    user: 'Diretório personalizado',
+    path: 'PATH do sistema'
+  }
+};
 
 /** Orca and the worker may spell one path differently (separator, drive-letter case, trailing slash). */
 function samePath(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -446,7 +485,22 @@ export function setup(ctx: PanelContext): void {
   void refreshStatus();
 }
 
+function InstallToolchainButton(busy: string | null, reinstall = false) {
+  return (
+    <Button
+      variant={reinstall ? 'outline' : 'solid'}
+      tone={reinstall ? 'neutral' : 'accent'}
+      icon="download"
+      disabled={busy !== null}
+      onPress={handleInstallToolchain}
+    >
+      {busy === 'install' ? tr('btnInstalling') : reinstall ? tr('btnReinstallBinaries') : tr('btnInstallBinaries')}
+    </Button>
+  );
+}
+
 function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
+  const messages = TOOLCHAIN_MESSAGES[resolvePanelLocale(env.locale)];
   const compile = status.lastCompile;
   const agent = activeAgentLabel(status.activeAgent);
   const workspaces = status.orcaWorkspaces ?? [];
@@ -476,6 +530,19 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
   if (agent) info.push({ label: tr('kvActiveAgent'), value: agent, tone: 'accent' });
   return (
     <Stack gap="md">
+      {!status.toolchain.tinymist.available ? (
+        <Callout tone="warning" title={messages.title}>
+          <Stack gap="sm">
+            <Text size="sm">{messages.description}</Text>
+            <Row gap="xs" wrap>
+              {InstallToolchainButton(busy)}
+              <Button variant="outline" icon="wrench" onPress={() => set(activeTabAtom, 'toolchain')}>
+                {tr('tabToolchain')}
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
       <Card title={tr('cardWorkbenchTitle')} description={tr('cardWorkbenchDesc')}>
         <Stack gap="sm">
           <Row gap="xs" wrap>
@@ -658,6 +725,13 @@ function OutlineTab(status: TypwriterStatus, outline: OutlineResult | null, busy
   );
 }
 
+function toolchainValue({ available, version, source }: ToolchainItem, missing: PanelMessageKey): string {
+  if (!available) return tr(missing);
+  const label = version ?? tr('availableFallback');
+  if (source !== 'managed' && source !== 'user' && source !== 'path') return label;
+  return `${label} · ${TOOLCHAIN_MESSAGES[resolvePanelLocale(env.locale)][source]}`;
+}
+
 function ToolchainTab(
   status: TypwriterStatus,
   doctor: WordDoctorResult | null,
@@ -674,29 +748,17 @@ function ToolchainTab(
             items={[
               {
                 label: tr('kvTinymist'),
-                value: tinymist.available ? (tinymist.version ?? tr('availableFallback')) : tr('missing'),
+                value: toolchainValue(tinymist, 'missing'),
                 tone: tinymist.available ? 'success' : 'danger'
               },
               {
                 label: tr('kvTypstCli'),
-                value: typst.available ? (typst.version ?? tr('availableFallback')) : tr('missingFallbackTinymist'),
+                value: toolchainValue(typst, tinymist.available ? 'missingFallbackTinymist' : 'missing'),
                 tone: typst.available ? 'success' : 'warning'
               }
             ]}
           />
-          <Button
-            variant={tinymist.available ? 'outline' : 'solid'}
-            tone={tinymist.available ? 'neutral' : 'accent'}
-            icon="download"
-            disabled={busy !== null}
-            onPress={handleInstallToolchain}
-          >
-            {busy === 'install'
-              ? tr('btnInstalling')
-              : tinymist.available
-                ? tr('btnReinstallBinaries')
-                : tr('btnInstallBinaries')}
-          </Button>
+          {InstallToolchainButton(busy, tinymist.available)}
         </Stack>
       </Card>
 

@@ -26,7 +26,7 @@ import { createLogger } from '../host/log.js';
 import { WorkspaceWatcher } from '../host/watch.js';
 import { hostBuild, hostStale } from '../host/host-build.js';
 import { openFolderDialog } from '../host/dialog.js';
-import { cleanDirList, findExecutable, findTinymist, userToolDirs } from '../host/programs.js';
+import { cleanDirList, findExecutable, findTinymist, resolveToolDirs, userToolDirs } from '../host/programs.js';
 import { TypstProjectCompiler } from '../host/typst-compile.js';
 import * as wordexport from '../host/wordexport.js';
 
@@ -58,6 +58,16 @@ const SHARED_READS = new Set([
   'templates:list', 'templates:survey', 'templates:universeIndex', 'templates:universeThumbnail',
   'typst:resolve', 'typst:packageFiles', 'toolchain:probe'
 ]);
+
+/** Classify the selected CLI using the resolver's directory normalization and case rules. */
+function typstSource(command, binDir, extraDirs) {
+  const dir = dirname(command);
+  const matches = (candidate) => cleanDirList([dir, candidate]).length === 1;
+  // An empty environment excludes PATH. The default plugin bin counts as managed.
+  if (resolveToolDirs({ binDir, env: {} }).some(matches)) return 'managed';
+  if (resolveToolDirs({ extraDirs, pluginBin: '', env: {} }).some(matches)) return 'user';
+  return 'path';
+}
 
 function sanitizePdfName(raw) {
   const base = String(raw || '')
@@ -1035,6 +1045,8 @@ export class OrcaTypwriterHostServer {
       typst: {
         available: Boolean(typstPath),
         path: typstPath || null,
+        // Only identify a working CLI. A file named typst may fail both version probes.
+        ...(typstVersion ? { source: typstSource(typstPath, this.binDir, extraDirs) } : {}),
         version: typstVersion
       },
       l2wordBundled: existsSync(join(this.pluginRoot, 'vendor', 'L2Word', 'scripts', 'doctor.py'))
