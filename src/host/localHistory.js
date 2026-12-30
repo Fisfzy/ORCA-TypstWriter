@@ -296,6 +296,30 @@ export class LocalHistory {
     });
   }
 
+  /** Share one listing and one place in the file queue across all requested snapshots. */
+  async readMany(resource, ids) {
+    if (!Array.isArray(ids)) throw new TypeError('Expected an array of history ids');
+    // Only scalar ids have meaningful map keys. Never coerce an object into a file name.
+    const requested = [...new Set(ids.filter((id) => id === null || typeof id !== 'object'))];
+    // Define even invalid keys (including "__proto__") as ordinary own properties.
+    const contents = Object.fromEntries(requested.map((id) => [id, null]));
+    const valid = requested.filter((id) => typeof id === 'string' && ID_RE.test(id));
+    if (!valid.length) return contents;
+    return this.#queueFile(resource, async () => {
+      const model = await this.#load(resource);
+      const present = new Set(model.entries.map((entry) => entry.id));
+      const matches = valid.filter((id) => present.has(id));
+      const dir = this.#folder(resource);
+      const batch = 8;
+      for (let i = 0; i < matches.length; i += batch) {
+        await Promise.all(matches.slice(i, i + batch).map(async (id) => {
+          contents[id] = await readFile(join(dir, id), 'utf8').catch(() => null);
+        }));
+      }
+      return contents;
+    });
+  }
+
   remove(resource, id) {
     return this.#queueFile(resource, async () => {
       const model = await this.#load(resource);

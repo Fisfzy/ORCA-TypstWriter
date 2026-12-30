@@ -301,9 +301,9 @@ export function createOrcaDispatch({
   // file always agree. Arguments the upstream IPC validated (absolute path, bounded string) are
   // validated the same way here.
 
-  const confined = async (p) => {
+  const confined = async (p, roots = allowedRoots()) => {
     if (typeof p !== 'string' || !isAbsolute(p)) throw new Error('Not an absolute path');
-    await assertInsideRoots(p, allowedRoots());
+    await assertInsideRoots(p, roots);
     return p;
   };
   const text = (s, max = Infinity) => {
@@ -325,6 +325,11 @@ export function createOrcaDispatch({
     (await recording()) ? historyStore().add(await confined(p), text(content), source === undefined ? undefined : text(source, 200)) : null;
   base.handlers['history:list'] = async (p) => historyStore().list(await confined(p));
   base.handlers['history:read'] = async (p, id) => historyStore().read(await confined(p), text(id, 64));
+  base.handlers['history:readBatch'] = async (root, file, ids) => {
+    const workspace = await confined(root);
+    const resource = await confined(file, [workspace]);
+    return { ok: true, contents: await historyStore().readMany(resource, ids) };
+  };
   base.handlers['history:remove'] = async (p, id) => historyStore().remove(await confined(p), text(id, 64));
   base.handlers['history:rename'] = async (p, id, label) => historyStore().rename(await confined(p), text(id, 64), text(label, 200));
   base.handlers['history:removeAll'] = async () => historyStore().removeAll();

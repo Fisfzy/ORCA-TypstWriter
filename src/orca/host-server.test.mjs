@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { copyFile, link, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { copyFile, link, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, Server } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import test from 'node:test';
 
 import { LocalHistory } from '../host/localHistory.js';
+import { clearPreviewHtmlCache, preparedPreviewHtml } from '../host/previewPage.js';
 import { OrcaTypwriterHostServer } from './host-server.js';
 
 /** A pause that never keeps the test process alive on its own. */
@@ -74,12 +76,13 @@ async function removeDir(dir) {
  * A host built without that folder would run against the person's real ~/.orca-typwriter, so the
  * folder is checked on the host, not just handed to it.
  */
-async function newHost(t, preferredPort) {
+async function newHost(t, preferredPort, idleReclaimMs) {
   const dataDir = await mkdtemp(join(tmpdir(), 'typwriter-close-host-'));
   const srv = new OrcaTypwriterHostServer({
     dataRoot: dataDir,
     binDir: join(dataDir, 'bin'),
     preferredPort,
+    idleReclaimMs,
     locale: 'en-US',
     cli: { async runOrcaJson() { return { ok: true, result: {} }; } }
   });
@@ -388,8 +391,8 @@ test('host-server close() stops everything else when one part will not stop, and
 
 // Drive the real HTTP request handler without a socket. Tests can control exactly
 // when the response becomes writable again, or close it while a read is pending.
-async function inMemoryHost(t) {
-  const srv = await newHost(t, 0);
+async function inMemoryHost(t, idleReclaimMs) {
+  const srv = await newHost(t, 0, idleReclaimMs);
   t.mock.method(Server.prototype, 'listen', function () {
     this.address = () => ({ port: 24780 });
     queueMicrotask(() => this.emit('listening'));
@@ -414,6 +417,161 @@ async function inMemoryHost(t) {
   }
   return { srv, request };
 }
+
+function mockPreviewFetch(t) {
+  clearPreviewHtmlCache();
+  t.after(clearPreviewHtmlCache);
+  return t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    text: async () => '<body>ws://127.0.0.1:23625</body>'
+  }));
+}
+
+test('preview HTML retains the eight most recently used pages and clears even across a pending fetch', async (t) => {
+  const fetchPage = mockPreviewFetch(t);
+  const page = (i) => preparedPreviewHtml({ host: '127.0.0.1:' + (24000 + i) });
+  for (let i = 0; i < 8; i++) await page(i);
+  await page(0);
+  await page(8);
+  await page(0);
+  assert.equal(fetchPage.mock.callCount(), 9, 'a hit moved the oldest page to the back');
+  await page(1);
+  assert.equal(fetchPage.mock.callCount(), 10, 'the ninth page evicted the least recent one');
+
+  const pending = page(9);
+  clearPreviewHtmlCache();
+  await pending;
+  await page(9);
+  assert.equal(fetchPage.mock.callCount(), 12, 'an old request cannot repopulate a cleared cache');
+  for (const i of [1, 0, 8, 7, 6, 5, 4, 3]) await page(i);
+  assert.equal(fetchPage.mock.callCount(), 20);
+});
+
+test('offline SSE backlog caps UTF-8 bytes and count, dropping LSP traffic first and replaying in order', async (t) => {
+  const { srv, request } = await inMemoryHost(t);
+  const checkBytes = () => {
+    assert.equal(srv.pendingFrameBytes, srv.pendingFrames.reduce((n, frame) => n + Buffer.byteLength(frame), 0));
+    assert.ok(srv.pendingFrameBytes <= 1024 * 1024);
+  };
+  const large = '中'.repeat(180_000);
+  srv.emit('keep', 1);
+  srv.emit('typst:lsp:message', large);
+  srv.emit('newer', large);
+  checkBytes();
+  assert.equal(srv.pendingFrames.length, 2);
+  assert.match(srv.pendingFrames[0], /^event: keep/);
+  assert.ok(srv.pendingFrames[1].startsWith('event: newer'));
+  srv.emit('last', large);
+  srv.emit('oversize', 'x'.repeat(1024 * 1024));
+  checkBytes();
+  assert.equal(srv.pendingFrames.length, 1);
+  assert.ok(srv.pendingFrames[0].startsWith('event: last'));
+  const stream = request('events');
+  assert.equal(srv.pendingFrameBytes, 0);
+  stream.emit('drain');
+  assert.ok(stream.frames[1].startsWith('event: last'));
+  stream.destroy();
+
+  for (let i = 0; i <= 500; i++) srv.emit('small', i);
+  checkBytes();
+  assert.equal(srv.pendingFrames.length, 500);
+  assert.equal(srv.pendingFrames[0], 'event: small\ndata: 1\n\n');
+  assert.equal(srv.pendingFrames.at(-1), 'event: small\ndata: 500\n\n');
+  await srv.close();
+  assert.equal(srv.pendingFrameBytes, 0);
+});
+
+test('idle reclaim follows the last SSE disconnect, cancels on reconnect or RPC and keeps the host usable', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { srv, request } = await inMemoryHost(t, 50);
+  const http = srv.server;
+  await srv.setActiveRoot(srv.dataRoot);
+  const fetchPage = mockPreviewFetch(t);
+  const page = () => preparedPreviewHtml({ host: '127.0.0.1:24000' });
+  await page();
+  const stops = [
+    t.mock.method(srv.lsp, 'stop'),
+    t.mock.method(srv.previewServer, 'close'),
+    t.mock.method(srv.watcher, 'stop')
+  ];
+  const counts = () => stops.map((stop) => stop.mock.callCount());
+  const killAll = t.mock.method(srv.terminals, 'killAll');
+  const closeSessions = t.mock.method(srv.orcaSession, 'close');
+  const rpc = () => request('rpc', JSON.stringify({ fn: 'settings:get' })).done;
+  const first = request('events');
+  const other = request('events');
+  first.destroy();
+  t.mock.timers.tick(50);
+  assert.deepEqual(counts(), [0, 0, 0]);
+  other.destroy();
+  t.mock.timers.tick(49);
+  const back = request('events');
+  back.destroy();
+  t.mock.timers.tick(1);
+  assert.deepEqual(counts(), [0, 0, 0], 'the previous disconnect cannot stop a new session');
+  assert.equal((await rpc()).ok, true);
+  t.mock.timers.tick(50);
+  assert.deepEqual(counts(), [0, 0, 0], 'RPC activity cancels reclaim even without SSE');
+  request('events').destroy();
+  await srv.dispatch.call('settings:get', []);
+  t.mock.timers.tick(50);
+  assert.deepEqual(counts(), [0, 0, 0], 'direct RPC activity also cancels reclaim');
+  await page();
+  assert.equal(fetchPage.mock.callCount(), 1);
+
+  request('events').destroy();
+  srv.emit('typst:lsp:message', 'old');
+  srv.emit('keep', '中');
+  srv.emit('typst:lsp:exit', 0);
+  t.mock.timers.tick(49);
+  assert.deepEqual(counts(), [0, 0, 0]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(counts(), [1, 1, 1]);
+  assert.deepEqual(srv.pendingFrames, ['event: keep\ndata: "中"\n\n']);
+  assert.equal(srv.pendingFrameBytes, Buffer.byteLength(srv.pendingFrames[0]));
+  assert.equal(killAll.mock.callCount(), 0);
+  assert.equal(closeSessions.mock.callCount(), 0);
+  assert.equal(await srv.store.getActiveRoot(), srv.dataRoot);
+  assert.equal(srv.server, http);
+  assert.equal((await rpc()).ok, true);
+  await page();
+  assert.equal(fetchPage.mock.callCount(), 2, 'idle reclaim clears cached HTML');
+
+  request('events').destroy();
+  await srv.close();
+  t.mock.timers.tick(50);
+  assert.deepEqual(counts(), [2, 2, 2], 'teardown cancels the remaining timer');
+  await page();
+  assert.equal(fetchPage.mock.callCount(), 3, 'teardown clears cached HTML');
+});
+
+test('an in-flight read still protects services after a write invalidates shared results', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { srv, request } = await inMemoryHost(t, 50);
+  const stop = t.mock.method(srv.lsp, 'stop');
+  let release;
+  srv.dispatch.handlers['fs:read'] = () => new Promise((resolve) => { release = resolve; });
+  srv.dispatch.handlers['fs:write'] = () => true;
+  const stream = request('events');
+  const read = request('rpc', JSON.stringify({ fn: 'fs:read' }));
+  await request('rpc', JSON.stringify({ fn: 'fs:write' })).done;
+  assert.equal(srv.pendingReads.size, 0);
+  stream.destroy();
+  t.mock.timers.tick(50);
+  assert.equal(stop.mock.callCount(), 0);
+  release('done');
+  assert.equal((await read.done).value, 'done');
+  assert.equal(srv.inFlightReads.size, 0);
+});
+
+test('idleReclaimMs zero disables idle cleanup', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { srv, request } = await inMemoryHost(t, 0);
+  const stop = t.mock.method(srv.lsp, 'stop');
+  request('events').destroy();
+  t.mock.timers.tick(120_000);
+  assert.equal(stop.mock.callCount(), 0);
+});
 
 test('PDF saves claim names exclusively, including the last available suffix', async (t) => {
   const { srv, request } = await inMemoryHost(t);
@@ -535,6 +693,68 @@ test('status shares project walks and tool probes, then refreshes on configurati
   await srv.installToolchain();
   await srv.probeToolchain();
   assert.equal(dirs.mock.callCount(), 3);
+});
+
+test('history readMany loads one listing and reads each present snapshot once with bounded concurrency', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'typwriter-history-batch-'));
+  t.after(() => removeDir(home));
+  const history = new LocalHistory(home, { mergeWindowMs: 0 });
+  const file = join(home, 'paper.typ');
+  const texts = Array.from({ length: 12 }, (_, i) => i ? 'draft ' + i : '');
+  const entries = await Promise.all(texts.map((value) => history.add(file, value)));
+  const ids = entries.map((entry) => entry.id);
+  const originalRead = fs.readFile;
+  let active = 0;
+  let peak = 0;
+  const dirs = t.mock.method(fs, 'readdir');
+  const reads = t.mock.method(fs, 'readFile', async (...args) => {
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      return await originalRead(...args);
+    } finally {
+      active--;
+    }
+  });
+  // LocalHistory imports named functions from the built-in module.
+  syncBuiltinESMExports();
+  try {
+    const missing = ['abcd', '../outside', '__proto__', 1234, null];
+    const contents = await history.readMany(file, [...ids, ids[1], ...missing]);
+    assert.deepEqual(contents, Object.fromEntries([
+      ...ids.map((id, i) => [id, texts[i]]),
+      ...missing.map((id) => [id, null])
+    ]));
+    assert.equal(dirs.mock.callCount(), 1);
+    const files = reads.mock.calls.map((call) => basename(call.arguments[0]));
+    assert.deepEqual(files.sort(), ['entries.json', ...ids].sort());
+    assert.ok(peak > 1 && peak <= 8);
+  } finally {
+    dirs.mock.restore();
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('history:readBatch uses the same file key as history:read and confines both paths', async (t) => {
+  const { srv, request } = await inMemoryHost(t);
+  const root = join(srv.dataRoot, 'paper');
+  const file = join(root, 'main.typ');
+  await mkdir(root);
+  await srv.setActiveRoot(root);
+  const rpc = (fn, ...args) => request('rpc', JSON.stringify({ fn, args })).done;
+  const { id } = (await rpc('history:add', file, 'chapter one')).value;
+  const single = await rpc('history:read', file, id);
+  assert.deepEqual(single, { ok: true, value: 'chapter one' });
+  const batch = (dir, path) => rpc('history:readBatch', dir, path, [id, 'abcd']);
+  assert.deepEqual(await batch(root, file), {
+    ok: true, value: { ok: true, contents: { [id]: single.value, abcd: null } }
+  });
+  for (const result of [await batch(srv.dataRoot, file), await batch(root, join(srv.dataRoot, 'outside.typ'))]) {
+    assert.equal(result.ok, false);
+    assert.match(result.error, /EACCES/);
+  }
+  assert.deepEqual(await batch(root, 'main.typ'), await rpc('history:read', 'main.typ', id));
 });
 
 test('history rejects oversize saves immediately and orders file updates around global maintenance', async (t) => {

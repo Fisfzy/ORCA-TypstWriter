@@ -664,8 +664,16 @@ export function preparePreviewPage(html, opts) {
 	return close >= 0 ? out.slice(0, close) + inject + out.slice(close) : out + inject;
 }
 
-// 同一 host+主题只准备一次；页面内容随 tinymist 二进制走，进程内缓存即可
+// 每页都内嵌 wasm，只保留最近使用的 8 组 host 和主题。
+const MAX_CACHED_PAGES = 8;
 const cache = new Map();
+let cacheGeneration = 0;
+
+export function clearPreviewHtmlCache() {
+	cache.clear();
+	// 清理前已发出的请求仍可返回页面，但不能再填回缓存。
+	cacheGeneration++;
+}
 
 /**
  * 取 tinymist 页面并注入，返回可直接发给浏览器的 HTML。所有失败都以 Error 抛出，由路由层转成响应。
@@ -684,10 +692,19 @@ export async function preparedPreviewHtml({ host, background, foreground, scroll
 	};
 	const key = JSON.stringify([opts.dataPlaneHost, opts.background, opts.foreground, opts.scrollbarThumb, opts.scrollbarRadius, opts.dark]);
 	const hit = cache.get(key);
-	if (hit) return hit;
+	if (hit !== undefined) {
+		cache.delete(key);
+		cache.set(key, hit);
+		return hit;
+	}
+	const generation = cacheGeneration;
 	const res = await fetch(`http://${opts.dataPlaneHost}/`, { signal: AbortSignal.timeout(15000) });
 	if (!res.ok) throw new Error(`preview server answered ${res.status}`);
 	const page = preparePreviewPage(await res.text(), opts);
-	cache.set(key, page);
+	if (generation === cacheGeneration) {
+		cache.delete(key);
+		cache.set(key, page);
+		if (cache.size > MAX_CACHED_PAGES) cache.delete(cache.keys().next().value);
+	}
 	return page;
 }

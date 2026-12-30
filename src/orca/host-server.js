@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, orcaBinDir, orcaDataHome } from '../host/state.js';
 import { assertInsideRoots } from '../host/fsops.js';
 import { setOriginHint } from '../host/rpc.js';
-import { preparedPreviewHtml } from '../host/previewPage.js';
+import { clearPreviewHtmlCache, preparedPreviewHtml } from '../host/previewPage.js';
 import { Terminals } from '../host/term.js';
 import { LspHost } from '../host/lsp.js';
 import { appFilePath, injectIndex, readIndex, sendJson, serveFileBytes, serveStatic } from '../host/static.js';
@@ -45,13 +45,15 @@ const SESSION_COOKIE = 'typwriter_session';
 const UI_REV_COOKIE = 'typwriter_ui_rev';
 
 const MAX_EVENT_QUEUE_BYTES = 1024 * 1024;
+const MAX_PENDING_FRAMES = 500;
+const isLspFrame = (frame) => frame.startsWith('event: typst:lsp:');
 
 // Only share reads that don't start a session, consume a result or modify the project.
 const SHARED_READS = new Set([
   'fs:scan', 'fs:tree', 'fs:treeScan', 'fs:search', 'fs:read', 'fs:stat', 'fs:probe',
   'git:status', 'git:log', 'git:fileLog', 'git:show', 'git:showAt', 'git:fileAt',
   'git:changesIn', 'git:changesSince', 'git:branches', 'git:remotes', 'git:restoreInTheWay',
-  'history:all', 'history:usage', 'history:list', 'history:read',
+  'history:all', 'history:usage', 'history:list', 'history:read', 'history:readBatch',
   'doi:lookup', 'doi:search', 'doi:isbn', 'doi:pmid', 'zotero:probe', 'zotero:search',
   'templates:list', 'templates:survey', 'templates:universeIndex', 'templates:universeThumbnail',
   'typst:resolve', 'typst:packageFiles', 'toolchain:probe'
@@ -226,12 +228,14 @@ export function parseTypstOutline(text) {
 export class OrcaTypwriterHostServer {
   #toolchain;
   #projectFiles;
+  #idleTimer = null;
 
   constructor({
     pluginRoot = DEFAULT_PLUGIN_ROOT,
     dataRoot = orcaDataHome(),
     binDir = orcaBinDir(),
     preferredPort = 24780,
+    idleReclaimMs = 60_000,
     extraBinDirs = [],
     locale = process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || 'en',
     orcaTheme = null,
@@ -243,6 +247,7 @@ export class OrcaTypwriterHostServer {
     this.dataRoot = dataRoot;
     this.binDir = binDir;
     this.preferredPort = preferredPort;
+    this.idleReclaimMs = idleReclaimMs;
     this.extraBinDirs = extraBinDirs;
     this.orcaLocale = locale;
     this.orcaTheme = orcaTheme === 'dark' || orcaTheme === 'light' ? orcaTheme : null;
@@ -262,8 +267,11 @@ export class OrcaTypwriterHostServer {
     this.logger = createLogger(dataRoot);
     this.clients = new Map();
     this.pendingReads = new Map();
+    // A write invalidates shared results without ending the underlying reads.
+    this.inFlightReads = new Set();
     this.pingTimers = new Set();
     this.pendingFrames = [];
+    this.pendingFrameBytes = 0;
     this.claimedRoots = new Set();
 
     this.emit = (channel, payload) => {
@@ -272,8 +280,14 @@ export class OrcaTypwriterHostServer {
         // Between close() and the next start() no page is listening: what the children still emit
         // as they go down would only be replayed to the next workbench.
         if (this.stopped) return;
+        const bytes = Buffer.byteLength(frame);
+        if (bytes > MAX_EVENT_QUEUE_BYTES) return;
         this.pendingFrames.push(frame);
-        if (this.pendingFrames.length > 500) this.pendingFrames.shift();
+        this.pendingFrameBytes += bytes;
+        while (this.pendingFrames.length > MAX_PENDING_FRAMES || this.pendingFrameBytes > MAX_EVENT_QUEUE_BYTES) {
+          const stale = this.pendingFrames.findIndex(isLspFrame);
+          this.#dropPendingFrame(stale < 0 ? 0 : stale);
+        }
         return;
       }
       for (const send of this.clients.values()) send(frame);
@@ -306,12 +320,6 @@ export class OrcaTypwriterHostServer {
     // Selection edits run in throwaway terminal agents, closed once kept or reverted.
     this.regionEdits = new RegionEditManager({ store: this.store, logger: this.logger, cli, sessions: this.orcaSession });
 
-    const clearPendingLsp = () => {
-      for (let i = this.pendingFrames.length - 1; i >= 0; i--) {
-        if (this.pendingFrames[i].startsWith('event: typst:lsp:')) this.pendingFrames.splice(i, 1);
-      }
-    };
-
     this.dispatch = createOrcaDispatch({
       store: this.store,
       terminals: this.terminals,
@@ -319,7 +327,7 @@ export class OrcaTypwriterHostServer {
       acp: this.acp,
       appDir: this.appDir,
       binDir,
-      clearPendingLsp,
+      clearPendingLsp: () => this.#clearPendingLsp(),
       previewServer: this.previewServer,
       logger: this.logger,
       watcher: this.watcher,
@@ -339,6 +347,12 @@ export class OrcaTypwriterHostServer {
         }
       }
     });
+    // The worker can also call the dispatcher directly, without an HTTP request.
+    const dispatchCall = this.dispatch.call;
+    this.dispatch.call = (fn, args) => {
+      this.#cancelIdleReclaim();
+      return dispatchCall(fn, args);
+    };
 
     // 安装器只此一份：面板的 installToolchain() 与工作台的 typst:tinymist:* 用同一个实例。
     // 以前这里另建过一个，它的 probe 在没装时也返回一个对象（{ available: false }），
@@ -500,13 +514,52 @@ export class OrcaTypwriterHostServer {
     const pending = this.pendingReads.get(key);
     if (pending) return pending;
     const result = this.dispatch.call(fn, args).finally(() => {
+      this.inFlightReads.delete(result);
       if (this.pendingReads.get(key) === result) this.pendingReads.delete(key);
     });
+    this.inFlightReads.add(result);
     this.pendingReads.set(key, result);
     return result;
   }
 
+  #dropPendingFrame(index) {
+    const [frame] = this.pendingFrames.splice(index, 1);
+    this.pendingFrameBytes -= Buffer.byteLength(frame);
+  }
+
+  #clearPendingLsp() {
+    for (let i = this.pendingFrames.length - 1; i >= 0; i--) {
+      if (isLspFrame(this.pendingFrames[i])) this.#dropPendingFrame(i);
+    }
+  }
+
+  #cancelIdleReclaim() {
+    if (this.#idleTimer === null) return;
+    clearTimeout(this.#idleTimer);
+    this.#idleTimer = null;
+  }
+
+  #scheduleIdleReclaim() {
+    if (!(this.idleReclaimMs > 0) || this.stopped || this.closing || this.#idleTimer !== null) return;
+    const timer = setTimeout(() => {
+      // The handle also identifies this disconnect, even if a cancelled callback runs late.
+      if (this.#idleTimer !== timer) return;
+      this.#idleTimer = null;
+      if (this.clients.size || this.stopped || this.closing || this.inFlightReads.size) return;
+
+      // Start all three stops in this turn, before a reconnect can start fresh services.
+      void this.#stopResource('lsp', () => this.lsp.stop());
+      void this.#stopResource('preview server', () => this.previewServer.close());
+      void this.#stopResource('watcher', () => this.watcher.stop());
+      clearPreviewHtmlCache();
+      this.#clearPendingLsp();
+    }, this.idleReclaimMs);
+    this.#idleTimer = timer;
+    timer.unref?.();
+  }
+
   #openEvents(res) {
+    this.#cancelIdleReclaim();
     // Deleting while iterating preserves FIFO order without shifting the backlog on every write.
     const queue = new Set();
     let queuedBytes = 0;
@@ -514,7 +567,7 @@ export class OrcaTypwriterHostServer {
     const cleanup = () => {
       clearInterval(ping);
       this.pingTimers.delete(ping);
-      this.clients.delete(res);
+      if (this.clients.delete(res) && this.clients.size === 0) this.#scheduleIdleReclaim();
       res.off('drain', drain);
       queue.clear();
     };
@@ -557,7 +610,9 @@ export class OrcaTypwriterHostServer {
     res.once('error', disconnect);
     this.clients.set(res, send);
     send(': typwriter events\n\n');
-    for (const frame of this.pendingFrames.splice(0)) send(frame);
+    const pending = this.pendingFrames.splice(0);
+    this.pendingFrameBytes = 0;
+    for (const frame of pending) send(frame);
   }
 
   async #handle(req, res) {
@@ -584,6 +639,8 @@ export class OrcaTypwriterHostServer {
     if (p === `${BASE}/api/rpc` && req.method === 'POST') {
       if (!this.#hasHeaderToken(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
       if (!this.#requireJsonContentType(req, res)) return;
+      // Count activity immediately, including retries that join an existing read.
+      this.#cancelIdleReclaim();
       let body;
       try {
         body = JSON.parse(await this.#readBody(req));
@@ -1082,7 +1139,17 @@ export class OrcaTypwriterHostServer {
     return this.closing;
   }
 
+  async #stopResource(what, stop) {
+    try {
+      await stop();
+    } catch (e) {
+      this.logger.write(`[typwriter-orca] close: ${what} did not stop: ${String(e?.message || e)}`);
+    }
+  }
+
   async #teardown() {
+    this.#cancelIdleReclaim();
+    clearPreviewHtmlCache();
     // A start() still listening would settle into a server nobody owns: let it land first, then
     // close it with the rest.
     if (this.starting) await this.starting.catch(() => {});
@@ -1109,6 +1176,7 @@ export class OrcaTypwriterHostServer {
     }
     this.clients.clear();
     this.pendingReads.clear();
+    this.inFlightReads.clear();
     this.#projectFiles = this.#toolchain = null;
     // Each one runs even when the one before it fails: a child that will not stop must not keep
     // the others alive.
@@ -1123,15 +1191,12 @@ export class OrcaTypwriterHostServer {
       ['preview server', () => this.previewServer.close()],
       ['watcher', () => this.watcher.stop()]
     ]) {
-      try {
-        await stop();
-      } catch (e) {
-        this.logger.write(`[typwriter-orca] close: ${what} did not stop: ${String(e?.message || e)}`);
-      }
+      await this.#stopResource(what, stop);
     }
     // What the closed workbench queued up or claimed belongs to it alone: the next workbench
     // claims its folder again when its page loads.
     this.pendingFrames.length = 0;
+    this.pendingFrameBytes = 0;
     this.claimedRoots.clear();
     await serverClosed;
     const msg = '[typwriter-orca] stopped';
