@@ -7,12 +7,14 @@
 // 所以这里把「安装」做成真的：按当前平台挑官方 release 的 asset，下载 → 校验（能跑起来才算
 // 装好）→ 解包 → 落到 <插件>/bin/，并把进度和结果用 SSE 广播给面板（契约见 app.d.ts 的
 // TinymistInstallStep / TinymistInstallResult）。
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 /** 与随包测试过的那两份对齐（tinymist v0.15.12 / typst 0.15.1） */
 export const TINYMIST_VERSION = '0.15.12';
@@ -60,10 +62,10 @@ export const PINNED_SHA256 = Object.freeze({
 	'typst-x86_64-apple-darwin.tar.xz': '7f9fdd9584866245de9a79e0add8f9236fae6f40a8a45e2c4771ccc14db4e0fa'
 });
 
-export async function sha256File(filePath) {
+export async function sha256File(filePath, signal) {
 	return new Promise((resolve, reject) => {
 		const hash = createHash('sha256');
-		const s = createReadStream(filePath);
+		const s = createReadStream(filePath, { signal });
 		s.on('data', (chunk) => hash.update(chunk));
 		s.on('end', () => resolve(hash.digest('hex')));
 		s.on('error', reject);
@@ -74,13 +76,13 @@ export async function sha256File(filePath) {
  * Verify a downloaded archive against its pinned SHA-256 digest before extraction.
  * Deletes the downloaded file immediately if no digest is pinned or verification fails.
  */
-export async function verifyArchiveSha256(filePath, assetName, checksums = PINNED_SHA256) {
+export async function verifyArchiveSha256(filePath, assetName, checksums = PINNED_SHA256, signal) {
 	const expected = checksums?.[assetName];
 	if (!expected || !/^[a-f0-9]{64}$/i.test(expected)) {
 		await rm(filePath, { force: true }).catch(() => {});
 		throw Object.assign(new Error(`Missing pinned SHA-256 digest for ${assetName}`), { reason: 'checksum' });
 	}
-	const actual = await sha256File(filePath);
+	const actual = await sha256File(filePath, signal);
 	const expectedBuf = Buffer.from(expected.toLowerCase(), 'hex');
 	const actualBuf = Buffer.from(actual.toLowerCase(), 'hex');
 	if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
@@ -117,10 +119,12 @@ export function typstArchiveFor(target) {
 
 /** GitHub release 的 asset 清单（一次安装只问一次；限流时退回按名字直接拼） */
 const releaseAssets = new Map();
-async function assetsOf(repo, tag) {
+async function assetsOf(repo, tag, signal) {
+	signal.throwIfAborted();
 	const key = `${repo}@${tag}`;
 	if (releaseAssets.has(key)) return releaseAssets.get(key);
 	const res = await fetch(`https://api.github.com/repos/${repo}/releases/tags/v${tag}`, {
+		signal,
 		headers: { accept: 'application/vnd.github+json', 'user-agent': 'orca-typwriter' }
 	});
 	if (!res.ok) throw new Error(`release ${repo} v${tag}: HTTP ${res.status}`);
@@ -146,12 +150,7 @@ function pickAsset(assets, target, ext, cliName) {
 	);
 }
 
-/** 下载一个 URL 到文件，边写边报进度；截图不到总长时 total 记 0（UI 会显示不确定进度）
- *
- * 不用 fetch 的 body 流：undici 默认 bodyTimeout 300s，这条线路上 30MB 的包经常超过它，
- * 结果就是「下到一半 terminated」。这里换成 node:https，超时只按「多久没收到数据」算，
- * 并带 Range 断点续传 + 两次重试——国内访问 GitHub release 的现实约束。
- */
+/* fetch 后备下载：按 Range 续传，pipeline 统一处理背压、取消和流错误。 */
 async function fetchOnce(url, dest, { signal, onProgress, received, total }) {
 	const headers = { 'user-agent': 'orca-typwriter' };
 	// 续传：只取还没下到的部分。GitHub 的对象存储对 Range 支持很好（206）
@@ -162,23 +161,22 @@ async function fetchOnce(url, dest, { signal, onProgress, received, total }) {
 	const length = Number(res.headers.get('content-length') || 0);
 	// 206：content-length 是「剩余长度」，全长要从上次的 total 推回来
 	const full = status === 206 ? total || received + length : length;
-	const out = createWriteStream(dest, { flags: status === 206 ? 'a' : 'w' });
+	const source = res.body.getReader ? Readable.fromWeb(res.body) : res.body;
 	let got = status === 206 ? received : 0;
 	let last = 0;
-	try {
-		for await (const chunk of res.body) {
-			if (signal?.aborted) throw new Error('cancelled');
+	async function* progress(chunks) {
+		for await (const chunk of chunks) {
 			got += chunk.length;
-			if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
 			const now = Date.now();
 			if (now - last > 120) {
 				last = now;
 				onProgress({ phase: 'download', received: got, total: full });
 			}
+			yield chunk;
 		}
-	} finally {
-		await new Promise((r) => out.end(r));
 	}
+	await pipeline(source, progress, createWriteStream(dest, { flags: status === 206 ? 'a' : 'w' }), { signal });
+	signal.throwIfAborted();
 	onProgress({ phase: 'download', received: got, total: full || got });
 	return { received: got, total: full };
 }
@@ -186,13 +184,14 @@ async function fetchOnce(url, dest, { signal, onProgress, received, total }) {
 async function download(url, dest, { signal, onProgress, total }) {
 	// curl 优先：它跟随系统代理设置（Windows 的 WinINET / macOS 的系统代理），而这台机器上
 	// Node 的直连会 UND_ERR_CONNECT_TIMEOUT；curl 还自带重试与断点续传（-C -）。
-	if (hasCurl()) return downloadViaCurl(url, dest, { signal, onProgress, total });
+	signal.throwIfAborted();
+	if (await hasCurl(signal)) return downloadViaCurl(url, dest, { signal, onProgress, total });
 
 	let received = 0;
 	let known = total || 0;
 	// 四次尝试 + Range 续传：GitHub release 的直连会中途断
 	for (let attempt = 0; attempt < 4; attempt++) {
-		if (signal?.aborted) throw new Error('cancelled');
+		signal.throwIfAborted();
 		const r = await fetchOnce(url, dest, { signal, onProgress, received, total: known });
 		if (r.total) known = r.total;
 		received = r.received;
@@ -201,54 +200,79 @@ async function download(url, dest, { signal, onProgress, total }) {
 	throw new Error(`下载未完成（${received}/${known || '?'} 字节）`);
 }
 
-function hasCurl() {
-	const r = spawnSync('curl', ['--version'], { stdio: 'ignore', windowsHide: true });
-	return r.status === 0;
+// 取消和超时都等到 close 再返回，避免清理临时目录时子进程仍在写文件。
+function runTool(command, args, signal, timeoutMs) {
+	signal.throwIfAborted();
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+		let output = '';
+		let failure;
+		const stop = (error) => {
+			if (failure) return;
+			failure = error;
+			try {
+				child.kill('SIGKILL');
+			} catch {
+				/* 子进程已退出时仍等 close 收尾 */
+			}
+		};
+		const abort = () => stop(signal.reason);
+		const timer = setTimeout(() => stop(new Error(`${command} timed out`)), timeoutMs);
+		const capture = (chunk) => { output = (output + chunk).slice(-8192); };
+		for (const stream of [child.stdout, child.stderr]) {
+			stream?.on('data', capture);
+			stream?.on('error', stop);
+		}
+		child.on('error', (error) => { failure ??= error; });
+		child.once('close', (code) => {
+			clearTimeout(timer);
+			signal.removeEventListener('abort', abort);
+			if (failure) reject(failure);
+			else if (code === 0) resolve(output);
+			else reject(new Error(output.trim() || `${command} exit ${code}`));
+		});
+		signal.addEventListener('abort', abort, { once: true });
+		if (signal.aborted) abort();
+	});
 }
 
-function downloadViaCurl(url, dest, { signal, onProgress, total }) {
-	return new Promise((resolve, reject) => {
-		const args = ['-L', '--fail', '--silent', '--show-error', '--retry', '3', '--retry-delay', '2', '-C', '-', '-o', dest, url];
-		const child = spawn('curl', args, { windowsHide: true });
-		let err = '';
-		// curl 的进度在 stderr 上是一堆 \r，不如直接看落盘大小：稳定、也不依赖版本
-		const tick = setInterval(() => {
-			stat(dest)
-				.then((s) => onProgress({ phase: 'download', received: s.size, total: total || s.size }))
-				.catch(() => {});
-		}, 300);
-		const abort = () => child.kill();
-		signal?.addEventListener('abort', abort, { once: true });
-		child.stderr?.on('data', (c) => (err += c));
-		child.on('error', (e) => {
-			clearInterval(tick);
-			reject(e);
-		});
-		child.on('close', (code) => {
-			clearInterval(tick);
-			signal?.removeEventListener('abort', abort);
-			if (signal?.aborted) return reject(new Error('cancelled'));
-			if (code === 0) return resolve();
-			reject(new Error(err.trim() || `curl exit ${code}`));
-		});
-	});
+async function hasCurl(signal) {
+	try {
+		await runTool('curl', ['--version'], signal, 5000);
+		return true;
+	} catch {
+		signal.throwIfAborted();
+		return false;
+	}
+}
+
+async function downloadViaCurl(url, dest, { signal, onProgress, total }) {
+	const args = ['-L', '--fail', '--silent', '--show-error', '--retry', '3', '--retry-delay', '2', '-C', '-', '-o', dest, url];
+	// curl 的进度在 stderr 上是一堆 \r，不如直接看落盘大小：稳定、也不依赖版本
+	let active = true;
+	const tick = setInterval(() => {
+		stat(dest).then((s) => {
+			if (active && !signal.aborted) onProgress({ phase: 'download', received: s.size, total: total || s.size });
+		}).catch(() => {});
+	}, 300);
+	try {
+		await runTool('curl', args, signal, 15 * 60_000);
+	} finally {
+		active = false;
+		clearInterval(tick);
+	}
 }
 
 /** 用系统 tar 解包：Windows 10+ 的 bsdtar 能读 zip，GNU tar / bsdtar 都能读 tar.gz 和 tar.xz */
-function untar(archive, dir) {
-	return new Promise((resolve, reject) => {
-		const child = spawn('tar', ['-xf', archive, '-C', dir], { windowsHide: true });
-		let err = '';
-		child.stderr?.on('data', (c) => (err += c));
-		child.on('error', reject);
-		child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `tar exit ${code}`))));
-	});
+function untar(archive, dir, signal) {
+	return runTool('tar', ['-xf', archive, '-C', dir], signal, 120_000);
 }
 
 /** 解包目录里按文件名找可执行文件（release 里可能在根，也可能套一层目录） */
-async function findBinary(dir, name) {
+async function findBinary(dir, name, signal) {
 	const stack = [dir];
 	while (stack.length) {
+		signal.throwIfAborted();
 		const at = stack.pop();
 		let entries;
 		try {
@@ -267,28 +291,13 @@ async function findBinary(dir, name) {
 
 /** 跑一次 --version 拿到版本号；跑不起来 = 这份二进制在这个平台上不能用。
  *  文件不是可执行的格式时 spawn 会同步抛错（Windows 上 EFTYPE），这里一并算作跑不起来。 */
-function probeVersion(exe) {
-	return new Promise((resolve) => {
-		let out = '';
-		let child;
-		try {
-			child = spawn(exe, ['--version'], { windowsHide: true });
-		} catch {
-			resolve({ ok: false, out: '' });
-			return;
-		}
-		const timer = setTimeout(() => child.kill(), 15000);
-		child.stdout?.on('data', (c) => (out += c));
-		child.stderr?.on('data', (c) => (out += c));
-		child.on('error', () => {
-			clearTimeout(timer);
-			resolve({ ok: false, out: '' });
-		});
-		child.on('close', (code) => {
-			clearTimeout(timer);
-			resolve({ ok: code === 0, out });
-		});
-	});
+async function probeVersion(exe, signal) {
+	try {
+		return { ok: true, out: await runTool(exe, ['--version'], signal, 15_000) };
+	} catch {
+		signal.throwIfAborted();
+		return { ok: false, out: '' };
+	}
 }
 
 function tinymistVersionOf(out) {
@@ -298,8 +307,6 @@ function tinymistVersionOf(out) {
 		null
 	);
 }
-
-const CANCELLED = Symbol('cancelled');
 
 /**
  * 一次安装 = 一份 pin 住的 tinymist（+ typst CLI）。
@@ -354,40 +361,41 @@ export class TinymistInstaller {
 		return result;
 	}
 
-	async install() {
-		// 已经在位就直接成功：UI 只在缺失时露按钮，但重进面板可能重复点。
-		// 只认带 command 的结果——probe 返回别的对象（哪怕是 { available: false }）都不算装好。
-		const now = await this.probe?.();
-		if (now?.command) {
-			return { ok: true, command: now.command, version: now.version, typstVersion: now.typstVersion };
-		}
+	install() {
 		if (this.running) return this.running;
-
-		const target = targetFor();
-		if (!target) {
-			return this.#finish({
-				ok: false,
-				reason: 'unsupported',
-				detail: `没有为 ${process.platform}/${process.arch} 提供预编译的 tinymist；请自行安装后放进 PATH。`
-			});
-		}
-
 		this.abort = new AbortController();
-		this.running = this.#run(target).finally(() => {
+		this.running = this.#run(this.abort.signal).finally(() => {
 			this.running = null;
 			this.abort = null;
 		});
 		return this.running;
 	}
 
-	cancel() {
+	async cancel() {
+		const running = this.running;
 		this.abort?.abort();
+		await running;
 	}
 
-	async #run(target) {
-		const signal = this.abort.signal;
+	async #run(signal) {
 		let work = null;
 		try {
+			// 初次探测也属于本次安装，期间收到 cancel 不应再发起下载。
+			const now = await this.probe?.();
+			signal.throwIfAborted();
+			if (now?.command) {
+				return { ok: true, command: now.command, version: now.version, typstVersion: now.typstVersion };
+			}
+
+			const target = targetFor();
+			if (!target) {
+				return this.#finish({
+					ok: false,
+					reason: 'unsupported',
+					detail: `没有为 ${process.platform}/${process.arch} 提供预编译的 tinymist；请自行安装后放进 PATH。`
+				});
+			}
+
 			// the digest table must belong to the release about to be downloaded: said before a
 			// single byte is fetched, not after the whole archive has arrived and fails verification
 			const stale = pinnedDigestMismatch('tinymist');
@@ -395,7 +403,7 @@ export class TinymistInstaller {
 			await mkdir(this.binDir, { recursive: true });
 			work = await mkdtemp(join(tmpdir(), 'typwriter-tinymist-'));
 
-			const tinymist = await this.#asset(TINYMIST_REPO, TINYMIST_VERSION, target, target.kind === 'zip' ? '.zip' : '.tar.gz');
+			const tinymist = await this.#asset(TINYMIST_REPO, TINYMIST_VERSION, target, target.kind === 'zip' ? '.zip' : '.tar.gz', signal);
 			if (!tinymist) {
 				return this.#finish({
 					ok: false,
@@ -411,16 +419,17 @@ export class TinymistInstaller {
 				const staleTypst = pinnedDigestMismatch('typst');
 				if (staleTypst) throw Object.assign(new Error(staleTypst), { reason: 'checksum' });
 				const archive = typstArchiveFor(target);
-				const typst = await this.#asset(TYPST_REPO, TYPST_VERSION, archive, archive.ext);
+				const typst = await this.#asset(TYPST_REPO, TYPST_VERSION, archive, archive.ext, signal);
 				if (typst) await this.#place(typst, target.typstExe, work, signal, true);
 				else this.logger?.write?.(`[tinymist] typst v${TYPST_VERSION} 没有 ${archive.triple} 的包，跳过`);
 			} catch (e) {
-				if (e === CANCELLED) throw e;
+				signal.throwIfAborted();
 				this.logger?.write?.(`[tinymist] typst CLI 安装失败（不影响 tinymist）: ${e.message || e}`);
 			}
 
 			this.forget?.();
 			const info = await this.probe?.();
+			signal.throwIfAborted();
 			if (!info?.command) {
 				return this.#finish({
 					ok: false,
@@ -430,7 +439,7 @@ export class TinymistInstaller {
 			}
 			return this.#finish({ ok: true, command: info.command, version: info.version, typstVersion: info.typstVersion });
 		} catch (e) {
-			if (e === CANCELLED || signal.aborted) {
+			if (signal.aborted) {
 				return this.#finish({ ok: false, reason: 'cancelled', detail: '安装已取消。' });
 			}
 			const reason =
@@ -447,12 +456,14 @@ export class TinymistInstaller {
 		}
 	}
 
-	async #asset(repo, version, target, ext) {
+	async #asset(repo, version, target, ext, signal) {
 		const cliName = repo.split('/')[1].toLowerCase();
 		let assets;
 		try {
-			assets = await assetsOf(repo, version);
+			assets = await assetsOf(repo, version, signal);
+			signal.throwIfAborted();
 		} catch (e) {
+			signal.throwIfAborted();
 			// 限流/断网时退回按发布页的命名直接拼（GitHub 会 302 到对象存储）
 			const name = `${cliName}-${target.triple}${ext}`;
 			this.logger?.write?.(`[tinymist] release API 不可用（${e.message || e}），改按命名猜测 ${name}`);
@@ -473,6 +484,7 @@ export class TinymistInstaller {
 			total: asset.size || 0,
 			onProgress: step
 		});
+		signal.throwIfAborted();
 		const archiveBytes = (await stat(archive)).size;
 		if (!archiveBytes) throw new Error('下载得到空文件');
 
@@ -481,14 +493,16 @@ export class TinymistInstaller {
 			await rm(archive, { force: true }).catch(() => {});
 			throw Object.assign(new Error(`大小不符：期望 ${asset.size}，实际 ${archiveBytes}`), { reason: 'checksum' });
 		}
-		await verifyArchiveSha256(archive, asset.name);
+		await verifyArchiveSha256(archive, asset.name, PINNED_SHA256, signal);
+		signal.throwIfAborted();
 
 		step({ phase: 'extract', received: archiveBytes, total: archiveBytes });
 		const dir = join(work, `x-${exeName}`);
 		await mkdir(dir, { recursive: true });
-		await untar(archive, dir);
+		await untar(archive, dir, signal);
 
-		const found = await findBinary(dir, exeName);
+		const found = await findBinary(dir, exeName, signal);
+		signal.throwIfAborted();
 		if (!found) {
 			const seen = await readdir(dir, { recursive: true }).catch(() => []);
 			throw Object.assign(new Error(`包内找不到 ${exeName}（解出：${seen.slice(0, 6).join(', ')}）`), { reason: 'extract' });
@@ -497,10 +511,11 @@ export class TinymistInstaller {
 		const dest = join(this.binDir, exeName);
 		// 覆盖之前先让宿主收掉可能正在运行的那一份：Windows 上运行中的 exe 覆盖不了
 		if (!quiet) await this.beforeRemove?.();
+		signal.throwIfAborted();
 		await copyFile(found, dest);
 		if (process.platform !== 'win32') await chmod(dest, 0o755);
 
-		const version = await probeVersion(dest);
+		const version = await probeVersion(dest, signal);
 		if (!version.ok) throw Object.assign(new Error(`${exeName} 解出后无法运行`), { reason: 'broken' });
 		this.logger?.write?.(`[tinymist] ${exeName} 已安装（${tinymistVersionOf(version.out) ?? 'unknown'}）`);
 	}

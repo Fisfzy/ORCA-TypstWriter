@@ -68,7 +68,7 @@ async function writeProgram(dir, name) {
 function fakeProcess() {
   const child = new EventEmitter();
   child.pid = 4242;
-  child.stdin = { write() {}, end() {} };
+  child.stdin = Object.assign(new EventEmitter(), { write: () => true, end() {} });
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.killed = false;
