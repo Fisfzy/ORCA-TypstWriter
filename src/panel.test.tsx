@@ -80,17 +80,18 @@ test('renders workbench status and opens workbench on button press', async () =>
 });
 
 test('installs missing Tinymist directly from Workbench and clears the warning on success', async () => {
-  let installCalls = 0;
-  let installingDisabled: boolean | undefined;
+  const calls: unknown[] = [];
+  let preparing = false;
   const host = mockHost({
     requests: {
       'typwriter.status': missingTinymist,
-      'typwriter.installToolchain': async () => {
-        installCalls += 1;
+      'typwriter.installToolchain': async (input) => {
+        calls.push(input);
+        if (calls.length === 1) return { pending: 42 };
         // Let Orca draw the pending request before the mock returns the installed status.
         await setImmediate();
-        installingDisabled = panel?.find({ role: 'button', text: 'Installing…' })?.disabled;
-        return { ok: true, status: sampleStatus };
+        preparing = Boolean(panel?.find({ type: 'Spinner', label: 'Preparing…' }));
+        return { ok: true, version: '0.15.12', typstVersion: '0.15.1', status: sampleStatus };
       }
     }
   });
@@ -102,14 +103,112 @@ test('installs missing Tinymist directly from Workbench and clears the warning o
   const install = { role: 'button', text: 'Install Tinymist & Typst' };
   assert.equal(panel.find(install)?.disabled, false);
   await panel.press(install);
-  assert.equal(installCalls, 1);
-  assert.equal(installingDisabled, true);
+  assert.deepEqual(calls, [undefined, { waitFor: 42 }]);
+  assert.equal(preparing, true);
+  const success = panel.find({ type: 'Callout', text: /tinymist v0\.15\.12 · typst 0\.15\.1/ });
+  assert.equal(success?.props.tone, 'success');
+  assert.equal(success?.props.title, 'Installation complete');
   assert.equal(panel.valueOf({ type: 'Tabs' }), 'workbench');
   assert.equal(panel.find({ type: 'Callout', text: /live preview and compilation/i }), null);
   assert.equal(panel.find(install), null);
   assert.deepEqual(panel.errors, []);
   assert.deepEqual(panel.refusals, []);
   assert.deepEqual(panel.warnings, []);
+});
+
+test('live downloads follow the selected tab, report unknown sizes and cancel through the worker', async () => {
+  let cancels = 0;
+  const host = mockHost({
+    requests: {
+      'typwriter.status': missingTinymist,
+      'typwriter.cancelInstallToolchain': () => {
+        cancels++;
+        return { ok: true };
+      }
+    }
+  });
+  panel = await mount(panelModule, { host });
+  const mb = 1024 * 1024;
+  const cancel = { role: 'button', text: 'Cancel' };
+  await panel.post('typwriter.installProgress', {
+    active: true, phase: 'download', tool: 'tinymist', received: Math.round(12.4 * mb), total: 38 * mb
+  });
+  for (const tab of ['workbench', 'toolchain']) {
+    await panel.select({ type: 'Tabs' }, tab);
+    const bar = panel.find({ type: 'Progress', label: 'Downloading Tinymist…' });
+    assert.equal(bar?.props.value, 33);
+    assert.ok(panel.find({ type: 'Text', text: '12.4 / 38.0 MB · 33%' }));
+    assert.equal(panel.find(cancel)?.disabled, false);
+    assert.equal(panel.find({ role: 'button', text: 'Install Tinymist & Typst' }), null);
+  }
+
+  for (const [phase, tool, label] of [
+    ['verify', 'tinymist', 'Verifying SHA-256…'],
+    ['extract', 'tinymist', 'Extracting Tinymist…'],
+    ['prepare', 'typst', 'Preparing Typst…']
+  ] as const) {
+    await panel.post('typwriter.installProgress', { active: true, phase, tool });
+    assert.ok(panel.find({ type: 'Spinner', label }));
+    assert.equal(panel.find({ type: 'Progress' }), null);
+  }
+  await panel.post('typwriter.installProgress', {
+    active: true, phase: 'download', tool: 'typst', received: 5 * mb, total: 0
+  });
+  const unknown = panel.find({ type: 'Progress', label: 'Downloading Typst…' });
+  assert.ok(unknown);
+  assert.equal(unknown.props.value, undefined);
+  assert.ok(panel.find({ type: 'Text', text: '5.0 MB' }));
+  await panel.press(cancel);
+  assert.equal(cancels, 1);
+  assert.equal(panel.find({ role: 'button', text: 'Cancelling…' })?.disabled, true);
+  await panel.post('typwriter.installProgress', { active: false, phase: 'finished', ok: false, reason: 'cancelled' });
+  assert.equal(panel.find({ type: 'Callout', text: 'Installation cancelled' })?.props.tone, 'neutral');
+  assert.equal(panel.find({ type: 'Progress' }), null);
+  assert.equal(panel.find({ role: 'button', text: 'Install Tinymist & Typst' })?.disabled, false);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+  assert.deepEqual(panel.warnings, []);
+});
+
+test('Toolchain reports exact installation errors, falls back to the reason and treats cancellation as neutral', async () => {
+  const error = 'SHA-256 verification failed for tinymist.tar.gz';
+  const outcomes = [
+    { reason: 'checksum', error },
+    { reason: 'offline' },
+    { reason: 'cancelled', error: 'aborted' }
+  ];
+  const host = mockHost({
+    requests: {
+      'typwriter.status': missingTinymist,
+      'typwriter.installToolchain': () => ({ ok: false, ...outcomes.shift(), status: missingTinymist })
+    }
+  });
+  panel = await mount(panelModule, { host });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  for (const [text, tone] of [[error, 'danger'], ['offline', 'danger'], ['Installation cancelled', 'neutral']]) {
+    await panel.press({ role: 'button', text: 'Install Tinymist & Typst' });
+    assert.equal(panel.find({ type: 'Callout' })?.props.tone, tone);
+    assert.ok(panel.find({ type: 'Text', text }));
+    assert.equal(panel.find({ role: 'button', text: 'Cancel' }), null);
+  }
+  assert.deepEqual(panel.errors, []);
+});
+
+test('Typst verification, extraction and results are localized for a browser-initiated install', async () => {
+  const host = mockHost({ requests: { 'typwriter.status': missingTinymist } });
+  panel = await mount(panelModule, { host, locale: 'zh-CN' });
+  await panel.post('typwriter.installProgress', { active: true, phase: 'verify', tool: 'typst' });
+  assert.ok(panel.find({ type: 'Spinner', label: '正在校验 Typst…' }));
+  assert.ok(panel.find({ role: 'button', text: '取消' }));
+  await panel.post('typwriter.installProgress', { active: true, phase: 'extract', tool: 'typst' });
+  assert.ok(panel.find({ type: 'Spinner', label: '正在解压 Typst…' }));
+  await panel.post('typwriter.installProgress', {
+    active: false, phase: 'finished', ok: true, version: 'v0.15.12', typstVersion: '0.15.1'
+  });
+  await panel.post('typwriter.state', sampleStatus);
+  assert.equal(panel.find({ type: 'Callout', text: /tinymist v0\.15\.12 · typst 0\.15\.1/ })?.props.title, '安装完成');
+  assert.equal(panel.find({ type: 'Spinner' }), null);
+  assert.deepEqual(panel.errors, []);
 });
 
 test('the Chinese Workbench warning links directly to Toolchain without installing', async () => {

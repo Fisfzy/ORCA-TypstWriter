@@ -85,6 +85,81 @@ test('worker starts the host with the system locale even when LANG is C.UTF-8', 
   }
 });
 
+test('installer progress reaches the sidebar and Cancel stops the same installer during its initial probe', async () => {
+  const { TYPWRITER_LAZY_SERVER, TYPWRITER_SKIP_AGENT_PROBE } = process.env;
+  process.env.TYPWRITER_LAZY_SERVER = '1';
+  process.env.TYPWRITER_SKIP_AGENT_PROBE = '1';
+  const proto = OrcaTypwriterHostServer.prototype;
+  const install = proto.installToolchain;
+  let resolveProbe!: () => void;
+  const probe = new Promise<void>((resolve) => { resolveProbe = resolve; });
+  let host!: OrcaTypwriterHostServer;
+  const start = mock.method(proto, 'installToolchain', function (this: OrcaTypwriterHostServer) {
+    host = this;
+    // Never query releases or touch real binaries, even if cancellation regresses.
+    this.installer.probe = async () => {
+      await probe;
+      return { command: 'tinymist', version: '0.15.12', typstVersion: '0.15.1' };
+    };
+    return install.call(this);
+  });
+  const cancel = mock.method(proto, 'cancelInstallToolchain');
+  let worker: Awaited<ReturnType<typeof mountWorker>> | undefined;
+  try {
+    worker = await mountWorker(main, { host: mockOrca() });
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const installing = worker.request('typwriter.installToolchain');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const events = () => worker!.posts.filter((p) => p.event === 'typwriter.installProgress').map((p) => p.payload);
+    assert.deepEqual(events(), [{ active: true, phase: 'prepare', tool: 'tinymist', received: 0, total: 0 }]);
+    await worker.request('typwriter.status');
+    assert.deepEqual(events(), [events()[0], events()[0]]);
+    const step = { phase: 'download', tool: 'typst', received: 50, total: 100 };
+    host.emit('typst:tinymist:progress', step);
+    host.emit('typst:tinymist:progress', { ...step, received: 51 });
+    assert.deepEqual(events().slice(2), [{ ...step, active: true, percent: 50 }]);
+    mock.timers.tick(160);
+    assert.deepEqual(events().at(-1), { ...step, received: 51, active: true, percent: 51 });
+    assert.ok(host.pendingFrames.some((frame: string) => frame.includes('typst:tinymist:progress')));
+    // Simulate a slow connection without waiting for Orca's per-request deadline.
+    mock.timers.tick(90_000);
+    const first = await installing;
+    assert.ok('pending' in first);
+    mock.timers.reset();
+    const resumed = worker.request('typwriter.installToolchain', { waitFor: first.pending });
+    const cancelling = worker.request('typwriter.cancelInstallToolchain');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(cancel.mock.callCount(), 1);
+    resolveProbe();
+    assert.deepEqual(await cancelling, { ok: true });
+    const result = await resumed;
+    assert.equal(start.mock.callCount(), 1);
+    assert.ok('status' in result);
+    assert.equal(result.reason, 'cancelled');
+    assert.ok(result.status.toolchain);
+    assert.deepEqual(events().at(-1), {
+      active: false, phase: 'finished', ok: false, reason: 'cancelled', error: result.error
+    });
+    const retry = await worker.request('typwriter.installToolchain');
+    assert.ok('status' in retry);
+    assert.equal(retry.ok, true);
+    assert.equal(retry.version, '0.15.12');
+    assert.equal(retry.typstVersion, '0.15.1');
+    await worker.deactivate();
+    worker = undefined;
+    assert.equal(host.installEvents.listenerCount('typst:tinymist:progress'), 0);
+    assert.equal(host.installEvents.listenerCount('typst:tinymist:finished'), 0);
+  } finally {
+    mock.timers.reset();
+    resolveProbe();
+    await worker?.deactivate();
+    start.mock.restore();
+    cancel.mock.restore();
+    restoreEnv('TYPWRITER_LAZY_SERVER', TYPWRITER_LAZY_SERVER);
+    restoreEnv('TYPWRITER_SKIP_AGENT_PROBE', TYPWRITER_SKIP_AGENT_PROBE);
+  }
+});
+
 test('starts loopback server, reports status, and shuts down cleanly', async () => {
   const worker = await mountWorker(main, { host: mockOrca() });
   try {

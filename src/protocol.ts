@@ -76,6 +76,29 @@ export type CompileResult = {
   detail?: string
 }
 
+export type InstallOutcome = {
+  ok: boolean
+  error?: string
+  reason?: string
+  version?: string
+  typstVersion?: string
+}
+
+export type InstallProgressEvent = Partial<InstallOutcome> & {
+  active: boolean
+  phase: 'prepare' | 'download' | 'verify' | 'extract' | 'finished'
+  tool?: 'tinymist' | 'typst'
+  received?: number
+  total?: number
+  percent?: number
+}
+
+export type InstallToolchainResult = InstallOutcome & { status: TypwriterStatus }
+
+export function downloadPercent(received = 0, total = 0): number | undefined {
+  return total > 0 ? Math.max(0, Math.min(100, Math.round(received / total * 100))) : undefined;
+}
+
 export type OutlineHeading = {
   line: number
   level: number
@@ -139,7 +162,12 @@ declare module 'orca' {
     'typwriter.pickFolder': { output: { picked: string | null; status: TypwriterStatus } }
     'typwriter.compile': { input?: { file?: string }; output: { compile: CompileResult; status: TypwriterStatus } }
     'typwriter.outline': { input?: { file?: string }; output: OutlineResult }
-    'typwriter.installToolchain': { output: { ok: boolean; error?: string; status: TypwriterStatus } }
+    /** A slow install can outlive Orca's 120 s request limit. Rejoin the same job until it settles. */
+    'typwriter.installToolchain': {
+      input: { waitFor: number } | undefined
+      output: InstallToolchainResult | { pending: number }
+    }
+    'typwriter.cancelInstallToolchain': { output: { ok: true } }
     'typwriter.wordDoctor': { output: WordDoctorResult }
     'typwriter.deployWordSkill': { output: DeploySkillResult }
     'typwriter.removeWordSkill': { output: DeploySkillResult }
@@ -151,5 +179,6 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'typwriter.state': TypwriterStatus
+    'typwriter.installProgress': InstallProgressEvent
   }
 }

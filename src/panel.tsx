@@ -17,6 +17,7 @@ import {
   ListItem,
   on,
   plugin,
+  Progress,
   read,
   Row,
   Select,
@@ -32,9 +33,12 @@ import {
   type PanelContext
 } from 'orca';
 import { resolvePanelLocale, t, type PanelMessageKey } from './i18n';
+import { downloadPercent } from './protocol';
 import type {
   CompileResult,
   DeploySkillResult,
+  InstallOutcome,
+  InstallProgressEvent,
   OutlineResult,
   ToolchainItem,
   TypwriterStatus,
@@ -44,7 +48,9 @@ import type {
 const statusAtom = atom<TypwriterStatus | null>(null);
 const activeTabAtom = atom('tab', 'workbench', { persist: 'plugin' });
 const busyActionAtom = atom<string | null>(null);
-const noticeAtom = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string } | null>(null);
+const noticeAtom = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; title?: string; text: string } | null>(null);
+const installAtom = atom<InstallProgressEvent | null>(null);
+const cancellingAtom = atom(false);
 const outlineAtom = atom<OutlineResult | null>(null);
 const doctorAtom = atom<WordDoctorResult | null>(null);
 const skillDeployAtom = atom<DeploySkillResult | null>(null);
@@ -427,20 +433,61 @@ async function handleCompile(): Promise<void> {
   }
 }
 
-async function handleInstallToolchain(): Promise<void> {
-  set(busyActionAtom, 'install');
-  set(noticeAtom, { tone: 'neutral', text: tr('noticeDownloading') });
-  try {
-    const res = await plugin.request('typwriter.installToolchain', undefined, { timeoutMs: 120000 });
-    set(statusAtom, res.status);
+function finishInstall(result: Partial<InstallOutcome>, status?: TypwriterStatus) {
+  set(installAtom, null);
+  set(cancellingAtom, false);
+  if (result.reason === 'cancelled') {
+    set(noticeAtom, { tone: 'neutral', text: tr('noticeInstallCancelled') });
+  } else if (result.ok) {
+    // Tinymist can report its embedded Typst version even if the optional CLI failed to install.
+    const hasCli = status?.toolchain.typst.available !== false;
+    const versions = [
+      result.version ? `tinymist v${result.version.replace(/^v/, '')}` : status?.toolchain.tinymist.version,
+      hasCli && (result.typstVersion ? `typst ${result.typstVersion}` : status?.toolchain.typst.version)
+    ].filter(Boolean).join(' · ');
     set(noticeAtom, {
-      tone: res.ok ? 'success' : 'danger',
-      text: res.ok ? tr('noticeInstallOk') : `${tr('noticeInstallFail')}${res.error ?? 'unknown error'}`
+      tone: 'success',
+      title: versions ? tr('noticeInstallOk') : undefined,
+      text: versions || tr('noticeInstallOk')
     });
+  } else {
+    const error = result.error || result.reason;
+    set(noticeAtom, {
+      tone: 'danger',
+      title: error ? tr('noticeInstallFail') : undefined,
+      text: error || tr('noticeInstallFail')
+    });
+  }
+}
+
+async function handleInstallToolchain(): Promise<void> {
+  // The finished event can precede the refreshed status. Don't allow a retry in that gap.
+  set(busyActionAtom, 'install');
+  set(noticeAtom, null);
+  set(installAtom, { active: true, phase: 'prepare', tool: 'tinymist' });
+  try {
+    // Orca limits each request to two minutes. Keep waiting for this job until it finishes or is cancelled.
+    const options = { timeoutMs: 120_000 };
+    let res = await plugin.request('typwriter.installToolchain', undefined, options);
+    while ('pending' in res) {
+      res = await plugin.request('typwriter.installToolchain', { waitFor: res.pending }, options);
+    }
+    set(statusAtom, res.status);
+    finishInstall(res, res.status);
   } catch (err) {
-    set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
+    if (read(installAtom)) finishInstall({ error: String((err as Error)?.message || err) });
   } finally {
     set(busyActionAtom, null);
+  }
+}
+
+async function handleCancelInstall(): Promise<void> {
+  set(cancellingAtom, true);
+  try {
+    await plugin.request('typwriter.cancelInstallToolchain');
+  } catch (err) {
+    set(cancellingAtom, false);
+    if (read(installAtom)) set(noticeAtom, { tone: 'danger', text: String((err as Error)?.message || err) });
   }
 }
 
@@ -486,6 +533,11 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('typwriter.state', (next) => {
       set(statusAtom, next);
+    }),
+    plugin.on('typwriter.installProgress', (event) => {
+      if (!event.active) return finishInstall(event);
+      if (!read(installAtom)) set(noticeAtom, null);
+      set(installAtom, event);
     })
   );
   if (typeof on === 'function') {
@@ -498,6 +550,44 @@ export function setup(ctx: PanelContext): void {
   void refreshStatus();
 }
 
+const INSTALL_STAGES = {
+  tinymist: {
+    prepare: 'installPrepare', download: 'installDownloadTinymist',
+    verify: 'installVerifyTinymist', extract: 'installExtractTinymist'
+  },
+  typst: {
+    prepare: 'installPrepareTypst', download: 'installDownloadTypst',
+    verify: 'installVerifyTypst', extract: 'installExtractTypst'
+  }
+} as const;
+
+function InstallProgress(event: InstallProgressEvent) {
+  const { phase, tool, received = 0, total = 0 } = event;
+  if (phase === 'finished') return null;
+  const label = tr(INSTALL_STAGES[tool ?? 'tinymist'][phase]);
+  const cancelling = read(cancellingAtom);
+  const percent = total > 0 ? event.percent ?? downloadPercent(received, total) : undefined;
+  const mb = (bytes: number) => (bytes / (1024 * 1024)).toLocaleString(resolvePanelLocale(env.locale), {
+    minimumFractionDigits: 1, maximumFractionDigits: 1
+  });
+  const size = total > 0 ? `${mb(received)} / ${mb(total)} MB · ${percent}%` : `${mb(received)} MB`;
+  return (
+    <Stack gap="xs">
+      {phase === 'download' ? (
+        <Progress label={label} value={percent} />
+      ) : (
+        <Spinner label={label} />
+      )}
+      <Row gap="xs" wrap align="center" justify="between">
+        {phase === 'download' ? <Text size="xs" muted>{size}</Text> : null}
+        <Button size="sm" variant="outline" disabled={cancelling} onPress={handleCancelInstall}>
+          {tr(cancelling ? 'btnCancelling' : 'btnCancelInstall')}
+        </Button>
+      </Row>
+    </Stack>
+  );
+}
+
 function InstallToolchainButton(busy: string | null, reinstall = false) {
   return (
     <Button
@@ -507,12 +597,13 @@ function InstallToolchainButton(busy: string | null, reinstall = false) {
       disabled={busy !== null}
       onPress={handleInstallToolchain}
     >
-      {busy === 'install' ? tr('btnInstalling') : reinstall ? tr('btnReinstallBinaries') : tr('btnInstallBinaries')}
+      {reinstall ? tr('btnReinstallBinaries') : tr('btnInstallBinaries')}
     </Button>
   );
 }
 
 function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
+  const install = read(installAtom);
   const messages = TOOLCHAIN_MESSAGES[resolvePanelLocale(env.locale)];
   const compile = status.lastCompile;
   const agent = activeAgentLabel(status.activeAgent);
@@ -543,7 +634,9 @@ function WorkbenchTab(status: TypwriterStatus, busy: string | null) {
   if (agent) info.push({ label: tr('kvActiveAgent'), value: agent, tone: 'accent' });
   return (
     <Stack gap="md">
-      {!status.toolchain.tinymist.available ? (
+      {install ? (
+        <Callout tone="neutral">{InstallProgress(install)}</Callout>
+      ) : !status.toolchain.tinymist.available && busy !== 'install' ? (
         <Callout tone="warning" title={messages.title}>
           <Stack gap="sm">
             <Text size="sm">{messages.description}</Text>
@@ -752,6 +845,7 @@ function ToolchainTab(
   busy: string | null
 ) {
   const { tinymist, typst, l2wordBundled } = status.toolchain;
+  const install = read(installAtom);
   const skillInstalled = Boolean(status.wordSkillInstalled);
   return (
     <Stack gap="md">
@@ -771,7 +865,7 @@ function ToolchainTab(
               }
             ]}
           />
-          {InstallToolchainButton(busy, tinymist.available)}
+          {install ? InstallProgress(install) : InstallToolchainButton(busy, tinymist.available)}
         </Stack>
       </Card>
 
@@ -830,7 +924,7 @@ function ToolchainTab(
 export default function Panel() {
   const status = read(statusAtom);
   const tab = read(activeTabAtom);
-  const busy = read(busyActionAtom);
+  const busy = read(installAtom) ? 'install' : read(busyActionAtom);
   const notice = read(noticeAtom);
   const outline = read(outlineAtom);
   const doctor = read(doctorAtom);
@@ -859,7 +953,7 @@ export default function Panel() {
       </Row>
 
       {notice ? (
-        <Callout tone={notice.tone}>
+        <Callout tone={notice.tone} title={notice.title}>
           <Text size="xs">{notice.text}</Text>
         </Callout>
       ) : null}

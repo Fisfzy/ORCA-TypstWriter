@@ -6,6 +6,7 @@
 //   - realpath workspace boundary confinement via orca-rpc + fsops
 //   - Fast teardown tracking all SSE ping timers & open keep-alive sockets
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -284,7 +285,13 @@ export class OrcaTypwriterHostServer {
     this.pendingFrameBytes = 0;
     this.claimedRoots = new Set();
 
+    this.installEvents = new EventEmitter();
     this.emit = (channel, payload) => {
+      // The sidebar can install even when the browser server is stopped or has no SSE clients.
+      if (channel === 'typst:tinymist:progress' || channel === 'typst:tinymist:finished') {
+        if (channel === 'typst:tinymist:finished') this.#toolchain = null;
+        this.installEvents.emit(channel, payload);
+      }
       const frame = `event: ${channel}\ndata: ${JSON.stringify(payload)}\n\n`;
       if (this.clients.size === 0) {
         // Between close() and the next start() no page is listening: what the children still emit
@@ -1107,12 +1114,16 @@ export class OrcaTypwriterHostServer {
   }
 
   async installToolchain() {
-    await mkdir(this.binDir, { recursive: true });
+    // The installer creates binDir itself. Start it synchronously so Cancel reaches the initial probe.
     try {
       return await this.installer.install();
     } finally {
       this.#toolchain = null;
     }
+  }
+
+  cancelInstallToolchain() {
+    return this.installer?.cancel?.();
   }
 
   async doctorWordExport() {
@@ -1194,7 +1205,7 @@ export class OrcaTypwriterHostServer {
     // the others alive.
     for (const [what, stop] of [
       ['dispatch', () => this.dispatch?.dispose?.()],
-      ['tinymist installer', () => this.installer?.cancel?.()],
+      ['tinymist installer', () => this.cancelInstallToolchain()],
       ['region edits', () => this.regionEdits.close()],
       ['orca sessions', () => this.orcaSession.close()],
       ['terminals', () => this.terminals.killAll()],

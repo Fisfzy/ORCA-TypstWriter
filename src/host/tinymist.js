@@ -299,7 +299,7 @@ async function downloadViaCurl(url, dest, { signal, onProgress, total }) {
 	let active = true;
 	const tick = setInterval(() => {
 		stat(dest).then((s) => {
-			if (active && !signal.aborted) onProgress({ phase: 'download', received: s.size, total: total || s.size });
+			if (active && !signal.aborted) onProgress({ phase: 'download', received: s.size, total: total || 0 });
 		}).catch(() => {});
 	}, 300);
 	try {
@@ -428,10 +428,11 @@ export class TinymistInstaller {
 		let work = null;
 		try {
 			// 初次探测也属于本次安装，期间收到 cancel 不应再发起下载。
+			this.#progress({ phase: 'prepare', tool: 'tinymist', received: 0, total: 0 });
 			const now = await this.probe?.();
 			signal.throwIfAborted();
 			if (now?.command) {
-				return { ok: true, command: now.command, version: now.version, typstVersion: now.typstVersion };
+				return this.#finish({ ok: true, command: now.command, version: now.version, typstVersion: now.typstVersion });
 			}
 
 			const target = targetFor();
@@ -458,7 +459,7 @@ export class TinymistInstaller {
 					detail: `tinymist v${TINYMIST_VERSION} 的发布里没有 ${target.triple} 的包。`
 				});
 			}
-			await this.#place(tinymist, target.exe, work, signal);
+			await this.#place('tinymist', tinymist, target.exe, work, signal);
 
 			// typst CLI：编译走终端里的 `typst compile`，缺了它只有预览能看、编译仍会失败。
 			// 属于尽力而为：失败只记日志，不让整次「安装 tinymist」失败。
@@ -466,8 +467,9 @@ export class TinymistInstaller {
 				const staleTypst = pinnedDigestMismatch('typst');
 				if (staleTypst) throw Object.assign(new Error(staleTypst), { reason: 'checksum' });
 				const archive = typstArchiveFor(target);
+				this.#progress({ phase: 'prepare', tool: 'typst', received: 0, total: 0 });
 				const typst = await this.#asset(TYPST_REPO, TYPST_VERSION, archive, archive.ext, signal);
-				if (typst) await this.#place(typst, target.typstExe, work, signal, true);
+				if (typst) await this.#place('typst', typst, target.typstExe, work, signal);
 				else this.logger?.write?.(`[tinymist] typst v${TYPST_VERSION} 没有 ${archive.triple} 的包，跳过`);
 			} catch (e) {
 				signal.throwIfAborted();
@@ -519,12 +521,9 @@ export class TinymistInstaller {
 		return pickAsset(assets, target, ext, cliName);
 	}
 
-	async #place(asset, exeName, work, signal, quiet = false) {
+	async #place(tool, asset, exeName, work, signal) {
 		const archive = join(work, asset.name);
-		// 次要包（typst CLI）不报进度：一次安装只有一条进度条，两个文件会让它先满再回退
-		const step = (s) => {
-			if (!quiet) this.#progress(s);
-		};
+		const step = (s) => this.#progress({ ...s, tool });
 		step({ phase: 'download', received: 0, total: asset.size || 0 });
 		await download(asset.url, archive, {
 			signal,
@@ -557,7 +556,7 @@ export class TinymistInstaller {
 
 		const dest = join(this.binDir, exeName);
 		// 覆盖之前先让宿主收掉可能正在运行的那一份：Windows 上运行中的 exe 覆盖不了
-		if (!quiet) await this.beforeRemove?.();
+		if (tool === 'tinymist') await this.beforeRemove?.();
 		signal.throwIfAborted();
 		await copyFile(found, dest);
 		if (process.platform !== 'win32') await chmod(dest, 0o755);

@@ -5,10 +5,14 @@
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
+import { downloadPercent } from './protocol';
 import type {
   ActiveAgentInfo,
   CompileResult,
   InstalledAgentInfo,
+  InstallOutcome,
+  InstallProgressEvent,
+  InstallToolchainResult,
   OrcaActionResult,
   OrcaWorkspaceInfo,
   TypwriterStatus
@@ -30,6 +34,7 @@ function toJson<T>(value: T): T {
 }
 
 let activeHost: OrcaTypwriterHostServer | null = null;
+let disposeInstallEvents: (() => void) | undefined;
 type FocusedOrcaWorkspace = { id: string | null; name: string | null; path: string | null; branch: string | null };
 let currentOrcaWorkspace: FocusedOrcaWorkspace = {
   id: null,
@@ -198,8 +203,107 @@ async function buildStatus(host: OrcaTypwriterHostServer): Promise<TypwriterStat
 
 async function pushStatus(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): Promise<TypwriterStatus> {
   const status = toJson(await buildStatus(host));
-  orca.panels.post('typwriter.state', status);
+  if (host === activeHost) orca.panels.post('typwriter.state', status);
   return status;
+}
+
+// The installer uses "detail" for failures and also returns a local command path.
+function installOutcome(result: InstallOutcome & { detail?: string }): InstallOutcome {
+  const { ok, error, detail, reason, version, typstVersion } = result;
+  return { ok, error: error || detail, reason, version, typstVersion };
+}
+
+async function runInstall(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): Promise<InstallToolchainResult> {
+  const s = workerStrings(host.orcaLocale);
+  const starting = updateStatusBar(orca, { text: s.statusInstalling, tone: 'warning' });
+  let result: InstallOutcome;
+  try {
+    result = installOutcome(await host.installToolchain());
+  } catch (err) {
+    result = { ok: false, error: String((err as Error)?.message || err) };
+  }
+  await starting;
+  const cancelled = result.reason === 'cancelled';
+  if (host === activeHost) {
+    await updateStatusBar(orca, {
+      text: result.ok || cancelled ? s.statusReady : s.statusInstallFailed,
+      tone: cancelled ? 'neutral' : result.ok ? 'success' : 'danger'
+    });
+  }
+  const status = await pushStatus(orca, host);
+  return toJson({ ...result, status });
+}
+
+function registerInstaller(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer) {
+  let jobId = 0;
+  let running = false;
+  let result: Promise<InstallToolchainResult> | undefined;
+  let last: InstallProgressEvent | undefined;
+  let lastPost = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pending: InstallProgressEvent | undefined;
+
+  // Keep the latest sample in a burst. A phase change or completion supersedes it immediately.
+  function post(event: InstallProgressEvent) {
+    clearTimeout(timer);
+    timer = undefined;
+    pending = undefined;
+    last = event;
+    lastPost = Date.now();
+    try {
+      orca.panels.post('typwriter.installProgress', toJson(event));
+    } catch {
+      // A closing panel must never interrupt the installer or the browser's SSE stream.
+    }
+  }
+  function progress({ phase, tool, received, total }: Omit<InstallProgressEvent, 'active'>) {
+    const percent = phase === 'download' ? downloadPercent(received, total) : undefined;
+    const event = { active: true, phase, tool, received, total, percent };
+    const wait = 160 - (Date.now() - lastPost);
+    if (wait <= 0 || last?.phase !== phase || last.tool !== tool) return post(event);
+    pending = event;
+    timer ??= setTimeout(() => { if (pending) post(pending); }, wait);
+  }
+  function finished(result: InstallOutcome) {
+    post({ active: false, phase: 'finished', ...installOutcome(result) });
+    // Browser-initiated installs have no panel RPC to refresh the toolchain.
+    if (!running) void pushStatus(orca, host).catch(() => {});
+  }
+  host.installEvents.on('typst:tinymist:progress', progress);
+  host.installEvents.on('typst:tinymist:finished', finished);
+
+  orca.panels.handle('typwriter.installToolchain', async (input) => {
+    // Orca caps a request at 120 s. Keep the same promise (even if it settled between
+    // requests) so waiting for the final status can never start another download.
+    if (input?.waitFor === undefined && !running) {
+      jobId++;
+      running = true;
+      result = runInstall(orca, host).finally(() => { running = false; });
+    }
+    if (!result || (input?.waitFor !== undefined && input.waitFor !== jobId)) {
+      throw new Error('Installation is no longer available');
+    }
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        result,
+        new Promise<{ pending: number }>((resolve) => {
+          timeout = setTimeout(() => resolve({ pending: jobId }), 90_000);
+        })
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+  orca.panels.handle('typwriter.cancelInstallToolchain', async () => {
+    await host.cancelInstallToolchain();
+    return { ok: true as const };
+  });
+  return () => {
+    clearTimeout(timer);
+    host.installEvents.off('typst:tinymist:progress', progress);
+    host.installEvents.off('typst:tinymist:finished', finished);
+  };
 }
 
 async function applySettingsToHost(orca: OrcaWorkerApi, host: OrcaTypwriterHostServer): Promise<void> {
@@ -392,6 +496,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onLog: (msg: string) => orca.log(msg)
   });
   activeHost = host;
+  disposeInstallEvents = registerInstaller(orca, host);
   // the workbench page's "Open Source Control" (RPC orca:openSourceControl) needs Orca's window,
   // which only this worker can reach
   host.dispatch?.setOpenSourceControl?.(() => openSourceControl(orca));
@@ -424,7 +529,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   // ---- Panel RPC handlers ----
-  orca.panels.handle('typwriter.status', async (input) => {
+  orca.panels.handle('typwriter.status', async (input, { panel }) => {
+    // A sidebar opened mid-install must be able to cancel even while the network is stalled.
+    const step = host.installer?.step;
+    if (step) orca.panels.post('typwriter.installProgress', { active: true, ...step }, { panel: panel.id });
     if (input?.locale && typeof input.locale === 'string') {
       host.setOrcaLocale(input.locale);
     }
@@ -507,23 +615,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('typwriter.outline', async (input) => {
     return toJson(await host.getOutline(null, input?.file ?? null));
-  });
-
-  orca.panels.handle('typwriter.installToolchain', async () => {
-    const s = workerStrings(host.orcaLocale);
-    await updateStatusBar(orca, { text: s.statusInstalling, tone: 'warning' });
-    try {
-      const res = await host.installToolchain();
-      await updateStatusBar(orca, {
-        text: res?.ok ? s.statusReady : s.statusInstallFailed,
-        tone: res?.ok ? 'success' : 'danger'
-      });
-      const status = await pushStatus(orca, host);
-      return toJson({ ok: Boolean(res?.ok), ...(res?.error ? { error: res.error } : {}), status });
-    } catch (err) {
-      const status = await pushStatus(orca, host);
-      return toJson({ ok: false, error: String((err as Error)?.message || err), status });
-    }
   });
 
   orca.panels.handle('typwriter.wordDoctor', async () => {
@@ -617,6 +708,8 @@ export async function deactivate(): Promise<void> {
   if (activeHost) {
     const host = activeHost;
     activeHost = null;
+    disposeInstallEvents?.();
+    disposeInstallEvents = undefined;
     await host.close();
   }
 }

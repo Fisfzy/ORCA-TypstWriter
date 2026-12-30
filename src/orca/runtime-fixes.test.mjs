@@ -489,6 +489,6 @@ test('a timed-out curl probe falls back to fetch and resumes a partial archive b
   const result = await installer.install();
   assert.equal(child.signal, 'SIGKILL');
   assert.deepEqual(ranges, [undefined, 'bytes=2-']);
-  assert.deepEqual(progress.at(-1), { phase: 'verify', received: 4, total: 4 });
+  assert.deepEqual(progress.at(-1), { phase: 'verify', tool: 'tinymist', received: 4, total: 4 });
   assert.equal(result.reason, 'checksum', 'the synthetic archive must fail the real checksum check');
 });
