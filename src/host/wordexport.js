@@ -5,10 +5,11 @@
 //   Typst 入口的 SKILL.md——AGENT 对话驱动导出时读的就是这份操作手册。
 // L2Word（MIT）本体在 vendor/L2Word，随插件分发。
 import { spawn } from 'node:child_process';
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { cp, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { existsSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertInsideRoots } from './fsops.js';
 import { buildToolEnv, extraDirsOf, findExecutable } from './programs.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -189,12 +190,28 @@ export function evaluateDoctorReport(report) {
  * env / spawn 可选：找解释器时读的环境、起进程的实现（测试用）。
  */
 export async function doctor({ binDir, extraDirs, getExtraDirs, env, spawn } = {}) {
-	if (!existsSync(join(VENDOR, 'scripts', 'doctor.py'))) {
-		return { ok: false, error: 'vendor/L2Word 缺失（插件安装不完整）' };
-	}
 	const dirs = extraDirs ?? extraDirsOf(getExtraDirs);
+	const metadata = { platform: process.platform, platformSupported: process.platform === 'win32', vendorDir: VENDOR };
+	if (!metadata.platformSupported) {
+		metadata.platformNote = 'Native MathType OLE (Equation.DSMT4) requires Windows, desktop Microsoft Word, MathType 7 and pywin32.';
+	}
+	const failure = (error) => {
+		const result = { ...metadata, ok: false, error };
+		// Keep checks/report absent on failure. Local executable discovery works even without doctor.py.
+		if (!metadata.platformSupported) {
+			const options = { binDir, extraDirs: dirs, env };
+			result.localTools = {
+				python: Boolean(findExecutable('python3', options) || findExecutable('python', options)),
+				pandoc: Boolean(findExecutable('pandoc', options))
+			};
+		}
+		return result;
+	};
+	if (!existsSync(join(VENDOR, 'scripts', 'doctor.py'))) {
+		return failure('vendor/L2Word 缺失（插件安装不完整）');
+	}
 	const r = await runPython(['scripts/doctor.py', '--json'], { cwd: VENDOR, binDir, extraDirs: dirs, env, spawn });
-	if (!r.ok && !r.out) return { ok: false, error: r.error || r.err || `doctor 退出码 ${r.code}` };
+	if (!r.ok && !r.out) return failure(r.error || r.err || `doctor 退出码 ${r.code}`);
 	// doctor 在缺件时也会打印 JSON（--json 分支先于退出码判定），优先解析
 	const jsonStart = r.out.indexOf('{');
 	const jsonEnd = r.out.lastIndexOf('}');
@@ -203,17 +220,124 @@ export async function doctor({ binDir, extraDirs, getExtraDirs, env, spawn } = {
 			const report = JSON.parse(r.out.slice(jsonStart, jsonEnd + 1));
 			// 出口码不可信（恒为 0）：缺没缺件只能从报告里算
 			const { blocked, checks, blockers } = evaluateDoctorReport(report);
-			return { ok: true, report, blocked, checks, blockers, python: r.python };
+			return { ...metadata, ok: true, report, blocked: blocked || !metadata.platformSupported, checks, blockers, python: r.python };
 		} catch {
 			/* 落到通用错误 */
 		}
 	}
-	return { ok: false, error: (r.err || r.out || '').slice(-400) || `doctor 退出码 ${r.code}` };
+	return failure((r.err || r.out || '').slice(-400) || `doctor 退出码 ${r.code}`);
+}
+
+// Match complete commands before looking for literal [ref...] text, so a valid
+// \hyperref[ref:one]{...} and image filenames are never counted as citations.
+const TEX_TOKENS = new RegExp([
+	/\\[%$\\]|%[^\r\n]*/,
+	/\\begin\{verbatim\}[\s\S]*?\\end\{verbatim\}/,
+	/\\hyperref\s*\[[^\]]*\]\s*\{(?<empty>\s*\})?/,
+	/\\includegraphics\*?\s*(?:\[[^\]]*\]\s*)?\{(?<image>[^{}]*)\}/,
+	/(?<ref>(?<![\w.+-])@(?:ref|eq)[\w.:-]*|\[ref[^[\]\r\n]*\]|\{\[\}ref[^\r\n{}]*\{\]\})/,
+	/(?<call>\\?#(?:cite|ref|figure)\s*\((?:(?:[^()\r\n]|\([^()\r\n]*\))*\))?)/,
+	/\\begin\{(?<env>math|displaymath|equation|eqnarray|align|alignat|flalign|gather|multline)\*?\}/,
+	/(?<display>\\\[|\$\$)/
+].map((pattern) => pattern.source).join('|'), 'g');
+
+/** Scan once in source order. File checks are separate so RPC and MCP can gate every path. */
+function scanConvertedTex(tex) {
+	const stats = { mathEnvironments: 0, displayEquations: 0, images: 0 };
+	const imagePaths = new Set();
+	const findings = [];
+	let line = 1;
+	let cursor = 0;
+	let inDollars = false;
+	for (const token of tex.matchAll(TEX_TOKENS)) {
+		while (cursor < token.index) {
+			if (tex[cursor++] === '\n') line++;
+		}
+		const match = token[0];
+		const { ref, empty, call, image, env, display } = token.groups;
+		if (ref) {
+			findings.push({ kind: 'unresolved-ref', line, match, message: 'Replace the unresolved Typst reference.' });
+		} else if (empty) {
+			findings.push({ kind: 'empty-hyperref', line, match, message: 'Add visible text to the empty hyperlink.' });
+		} else if (call) {
+			findings.push({ kind: 'typst-call', line, match, message: 'Convert the remaining Typst call to LaTeX.' });
+		} else if (image !== undefined) {
+			const path = image.trim().replace(/\\([_#%& ])/g, '$1');
+			stats.images++;
+			imagePaths.add(path);
+			findings.push({ line, match, path });
+		} else if (env) {
+			stats.mathEnvironments++;
+			if (env !== 'math') stats.displayEquations++;
+		} else if (display) {
+			if (display === '$$') inDollars = !inDollars;
+			if (display !== '$$' || inDollars) stats.displayEquations++;
+		}
+	}
+	return { stats: { ...stats, imagePaths: [...imagePaths] }, findings };
+}
+
+// Check each distinct path once, then report every occurrence in source order.
+function auditSummary({ stats, findings }, missing) {
+	const issues = [];
+	for (const item of findings) {
+		if (item.kind) {
+			issues.push(item);
+		} else if (missing.has(item.path)) {
+			issues.push({ kind: 'missing-image', line: item.line, match: item.match, message: 'Image file is missing or inaccessible.' });
+		}
+	}
+	return { ok: issues.length === 0, stats, issues };
+}
+
+/** With no baseDir the scan is text-only. Never read image contents. */
+export function auditConvertedTex(tex, { baseDir } = {}) {
+	const scan = scanConvertedTex(tex);
+	const missing = new Set();
+	if (!baseDir) return auditSummary(scan, missing);
+	for (const path of scan.stats.imagePaths) {
+		try {
+			if (statSync(resolve(baseDir, path)).isFile()) continue;
+		} catch {
+			// Missing and inaccessible files both need attention before export.
+		}
+		missing.add(path);
+	}
+	return auditSummary(scan, missing);
+}
+
+/** Both front ends supply trusted workspace roots, never a root from the request. */
+export async function auditTexFile(texPath, roots, activeRoot) {
+	if (typeof texPath !== 'string' || !/\.tex$/i.test(texPath)) throw new Error('Expected a .tex file');
+	if (!isAbsolute(texPath) && !activeRoot) throw new Error('Open a paper workspace first');
+	const target = await assertInsideRoots(isAbsolute(texPath) ? texPath : resolve(activeRoot, texPath), roots);
+	if (!/\.tex$/i.test(target) || !(await stat(target)).isFile()) throw new Error('Expected a .tex file');
+	const scan = scanConvertedTex(await readFile(target, 'utf8'));
+	const missing = new Set();
+	for (const path of scan.stats.imagePaths) {
+		try {
+			const file = await assertInsideRoots(resolve(dirname(target), path), roots);
+			if ((await stat(file)).isFile()) continue;
+		} catch {
+			// Treat out-of-workspace images exactly like missing files, including symlink escapes.
+		}
+		missing.add(path);
+	}
+	return auditSummary(scan, missing);
+}
+
+/** Only remove a complete leading YAML block. Preserve body whitespace and line endings. */
+export function stripFrontmatter(text) {
+	const opening = /^\uFEFF?---[ \t]*\r?\n/.exec(text);
+	if (!opening) return text;
+	const rest = text.slice(opening[0].length);
+	const closing = /^---[ \t]*(?:\r?\n|$)/m.exec(rest);
+	return closing ? rest.slice(closing.index + closing[0].length) : text;
 }
 
 /** Typst 入口的 SKILL.md：pandoc 语际转换 + L2Word 五阶段，步骤即 AGENT 的操作手册 */
-function typstSkillMarkdown(vendorSkill) {
-	const upstream = vendorSkill.split('\n').slice(2).join('\n'); // 去掉原 frontmatter，正文全保留
+export function typstSkillMarkdown(vendorSkill) {
+	const upstream = stripFrontmatter(vendorSkill);
 	return `---
 name: l2word-typst
 description: 把 Typst 论文转换成 Word（.docx），公式落地为可双击编辑的原生 MathType 对象，全程零 OMML。当用户要求"导出 Word"、"转 docx"、"论文转 Word 且公式要 MathType 格式"、"可编辑的 Word"时使用。先 pandoc 把 Typst 转成 LaTeX，再走 L2Word 五阶段流水线。

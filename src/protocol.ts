@@ -95,6 +95,11 @@ export type OutlineResult = {
 
 export type WordDoctorResult = {
   ok: boolean
+  platform?: string
+  platformSupported?: boolean
+  platformNote?: string
+  vendorDir?: string
+  localTools?: { python: boolean; pandoc: boolean }
   blocked?: boolean
   error?: string
   report?: Record<string, unknown>

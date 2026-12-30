@@ -234,6 +234,19 @@ const TOOLS = [
     }
   },
   {
+    name: 'typwriter_word_audit_tex',
+    description: 'Check LaTeX converted from Typst by Pandoc for unresolved references, empty links, Typst calls and missing images. Count display equations within the active workspace.',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tex_path: { type: 'string', description: 'Converted .tex file, absolute or relative to the active workspace. Images resolve relative to this file.' }
+      },
+      required: ['tex_path'],
+      additionalProperties: false
+    }
+  },
+  {
     name: 'typwriter_word_guide',
     description: 'Return the bundled L2Word Typst-to-Word (native Equation.DSMT4 MathType, zero-OMML) conversion workflow and script paths without modifying global skill directories.',
     inputSchema: {
@@ -321,6 +334,12 @@ async function handleToolCall(name, args = {}) {
     return wordexport.doctor({ binDir: BIN_DIR, extraDirs: await extraDirs() });
   }
 
+  if (name === 'typwriter_word_audit_tex') {
+    const root = await store.getActiveRoot();
+    if (!root) throw new Error('Open a paper workspace first');
+    return wordexport.auditTexFile(args.tex_path, [root], root);
+  }
+
   if (name === 'typwriter_word_guide') {
     const vendorDir = join(PLUGIN_ROOT, 'vendor', 'L2Word');
     const skillMd = await readFile(join(vendorDir, 'SKILL.md'), 'utf8').catch(() => '');
@@ -330,6 +349,7 @@ async function handleToolCall(name, args = {}) {
       scripts_dir: join(vendorDir, 'scripts'),
       doctor_cmd: `python "${join(vendorDir, 'scripts', 'doctor.py')}" --json`,
       pandoc_cmd: 'pandoc -f typst -t latex "<paper.typ>" -o build/paper.tex',
+      preflight: { tool: 'typwriter_word_audit_tex', arguments: { tex_path: 'build/paper.tex' } },
       pipeline_cmd: `python "${join(vendorDir, 'scripts', 'run.py')}" build/paper.tex -o "<paper.docx>" --auto-style --build-dir build`,
       rules_excerpt: skillMd.slice(0, 6000)
     };

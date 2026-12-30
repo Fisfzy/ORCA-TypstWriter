@@ -548,10 +548,62 @@ test('shows the Word doctor result per item and names what is missing', async ()
   assert.deepEqual(panel.refusals, []);
 });
 
+test('the Word card explains the Windows requirement and keeps local checks on unsupported hosts', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      'typwriter.wordDoctor': {
+        ok: true,
+        platformSupported: false,
+        report: { tools: { pandoc: '/bin/pandoc' }, deps: { lxml: true, 'python-docx': false } }
+      }
+    }
+  });
+  panel = await mount(panelModule, { host });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  await panel.press({ role: 'button', text: /Run Doctor/ });
+  assert.ok(panel.find({ text: /Native MathType OLE requires Windows, desktop Word, MathType 7 and pywin32/ }));
+  assert.ok(panel.find({ text: /checks local pandoc and Python/ }));
+  assert.deepEqual(doctorRows(panel)?.map((r) => [r.label, r.value]), [
+    ['Python lxml', 'Ready'],
+    ['python-docx', 'Missing'],
+    ['pandoc', 'Ready']
+  ]);
+  assert.equal(panel.find({ text: /Word \+ MathType ready|Missing: MathType install/ }), null);
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
+test('the localized platform note survives a failed doctor with only a platform name', async () => {
+  const host = mockHost({
+    requests: {
+      'typwriter.status': sampleStatus,
+      'typwriter.wordDoctor': {
+        ok: false,
+        platform: 'darwin',
+        error: 'Python ENOENT',
+        localTools: { python: false, pandoc: true }
+      }
+    }
+  });
+  panel = await mount(panelModule, { host, locale: 'zh-CN' });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  await panel.press({ role: 'button', text: /环境体检/ });
+  assert.ok(panel.find({ text: /原生 MathType OLE 需要 Windows、桌面版 Word、MathType 7/ }));
+  assert.ok(panel.find({ text: /Python ENOENT/ }));
+  const rows = panel.findAll({ type: 'KeyValue' }).flatMap((el) => Array.isArray(el.props.items) ? el.props.items : []);
+  assert.ok(rows.some((row) => row.label === 'Python' && row.value === '缺失'));
+  assert.ok(rows.some((row) => row.label === 'pandoc' && row.value === '已找到'));
+  assert.deepEqual(panel.errors, []);
+  assert.deepEqual(panel.refusals, []);
+});
+
 test('renders the checks the host evaluated, with a ready environment and an item the panel does not know', async () => {
   // `checks` / `blockers` are extras protocol.ts does not type, so they are declared beside the typed result.
   const evaluated: WordDoctorResult & { checks: unknown; blockers: unknown } = {
     ok: true,
+    platform: 'win32',
+    platformSupported: true,
     blocked: false,
     checks: [
       { id: 'mathType.dir', label: 'MathType', ok: true },
@@ -586,6 +638,7 @@ test('renders the checks the host evaluated, with a ready environment and an ite
   assert.ok(rows?.some((r) => r.label === 'Desktop Word'));
   assert.ok(rows?.some((r) => r.label === 'Vendor plugin'));
   assert.ok(panel.find({ text: /Word \+ MathType ready/ }));
+  assert.equal(panel.find({ text: /Native MathType OLE requires Windows/ }), null);
   assert.ok(panel.find({ text: /All checks passed\./ }));
   assert.deepEqual(panel.errors, []);
   assert.deepEqual(panel.refusals, []);

@@ -184,8 +184,23 @@ function doctorCheckLabel(check: DoctorCheck): string {
 /** The doctor's answer inside the Word card: one line per item, then a verdict naming what is missing. */
 function WordDoctorView(doctor: WordDoctorResult) {
   const { checks, blockers } = doctorDetailsOf(doctor);
+  const unsupported = doctor.platformSupported === false || (Boolean(doctor.platform) && doctor.platform !== 'win32');
+  // Only the local tools are actionable here. The full OLE checklist stays in the host report.
+  const visibleChecks = unsupported
+    ? checks.filter((c) => c.id === 'tools.pandoc' || c.id === 'deps.lxml' || c.id === 'deps.python-docx')
+    : checks;
   const failed = new Set([...checks.filter((c) => !c.ok).map((c) => c.id), ...blockers.map((b) => b.id)]);
-  const healthy = doctor.ok && doctor.blocked !== true && failed.size === 0;
+  const rows: KeyValueItem[] = visibleChecks.map((c) => ({
+    label: doctorCheckLabel(c),
+    value: tr(failed.has(c.id) ? 'doctorItemMissing' : 'doctorItemOk'),
+    tone: failed.has(c.id) ? 'danger' : 'success'
+  }));
+  if (unsupported && !doctor.ok && doctor.localTools && !rows.length) {
+    for (const [label, found] of [['Python', doctor.localTools.python], ['pandoc', doctor.localTools.pandoc]] as const) {
+      rows.push({ label, value: tr(found ? 'doctorItemFound' : 'doctorItemMissing'), tone: found ? 'neutral' : 'danger' });
+    }
+  }
+  const healthy = !unsupported && doctor.ok && doctor.blocked !== true && failed.size === 0;
   const failedNames = checks.filter((c) => failed.has(c.id)).map(doctorCheckLabel);
   for (const b of blockers) {
     if (!checks.some((c) => c.id === b.id)) failedNames.push(b.message ?? b.id);
@@ -199,22 +214,20 @@ function WordDoctorView(doctor: WordDoctorResult) {
         : tr('doctorWarnBody');
   return (
     <Stack gap="sm">
-      {checks.length > 0 ? (
-        <KeyValue
-          label={tr('doctorChecksLabel')}
-          items={checks.map((c) => ({
-            label: doctorCheckLabel(c),
-            value: tr(failed.has(c.id) ? 'doctorItemMissing' : 'doctorItemOk'),
-            tone: failed.has(c.id) ? 'danger' : 'success'
-          }))}
-        />
+      {unsupported ? (
+        <Callout tone="warning">
+          <Text size="xs">{tr('doctorPlatformNote')}</Text>
+        </Callout>
       ) : null}
-      <Callout
-        tone={!doctor.ok ? 'danger' : healthy ? 'success' : 'warning'}
-        title={doctor.ok && healthy ? tr('doctorReadyTitle') : tr('doctorWarnTitle')}
-      >
-        <Text size="xs">{body}</Text>
-      </Callout>
+      {rows.length > 0 ? <KeyValue label={tr('doctorChecksLabel')} items={rows} /> : null}
+      {!unsupported || !doctor.ok ? (
+        <Callout
+          tone={!doctor.ok ? 'danger' : healthy ? 'success' : 'warning'}
+          title={healthy ? tr('doctorReadyTitle') : tr('doctorWarnTitle')}
+        >
+          <Text size="xs">{body}</Text>
+        </Callout>
+      ) : null}
     </Stack>
   );
 }
@@ -773,11 +786,12 @@ function ToolchainTab(
               },
               {
                 label: tr('kvGlobalSkill'),
-                value: skillInstalled ? tr('kvInstalledAt') : tr('kvNotInstalledOptIn'),
+                value: skillInstalled ? tr('kvSkillInstalled') : tr('kvSkillOptional'),
                 tone: skillInstalled ? 'success' : 'neutral'
               }
             ]}
           />
+          <Text size="xs" muted>~/.agents/skills/l2word-typst</Text>
           <Row gap="xs" wrap>
             <Button size="sm" variant="outline" icon="wrench" disabled={busy !== null} onPress={handleWordDoctor}>
               {busy === 'doctor' ? tr('btnChecking') : tr('btnRunDoctor')}

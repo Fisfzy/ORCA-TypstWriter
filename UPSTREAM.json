@@ -1,8 +1,8 @@
 {
   "upstreamRepository": "https://github.com/Fisfzy/dsh-typwriter",
   "upstreamBranch": "typwriter-orca-1.10",
-  "upstreamCommit": "81ad20a958bd71a9e6bf2b7edbd6d3b435d09cb4",
-  "syncedAt": "2026-12-30T05:17:03.733Z",
+  "upstreamCommit": "0634256e4556e7445cf64694d133cc605e56d24c",
+  "syncedAt": "2026-12-30T11:36:44.683Z",
   "note": "upstreamCommit identifies the SPA base revision. The working tree also contains the menu and locale fixes identified by sourceOverrides (SHA-256). The complete editor build includes the native Orca Agent hooks, dictionaries and grammar engine. The files in app/ are copied unchanged from dist/.",
   "reproduceSteps": [
     "Use the typwriter-orca-1.10 checkout at upstreamCommit with the menu and locale changes matching sourceOverrides.",

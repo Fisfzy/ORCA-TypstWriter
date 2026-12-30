@@ -14,6 +14,7 @@ import { existsSync } from 'node:fs';
 import { openFileDialog, openFolderDialog, saveFileDialog, messageBoxDialog } from '../host/dialog.js';
 import { assertInsideRoots, createScopedFsOps } from '../host/fsops.js';
 import { createDispatch } from '../host/rpc.js';
+import { auditTexFile } from '../host/wordexport.js';
 import { orcaDataHome } from '../host/state.js';
 import { createLocalHistory } from '../host/localHistory.js';
 import { zoteroProbe, zoteroSearch, zoteroExport } from '../host/zotero.js';
@@ -275,6 +276,11 @@ export function createOrcaDispatch({
   base.handlers['agent:permissionGet'] = () => orcaEnv.permissionGet(store);
   base.handlers['agent:permissionSet'] = (preset) => orcaEnv.permissionSet(preset, store);
 
+  base.handlers['wordExport:auditTex'] = async (body) => {
+    const texPath = typeof body === 'string' ? body : body?.texPath;
+    const activeRoot = await store.getActiveRoot();
+    return auditTexFile(texPath, allowedRoots(), activeRoot);
+  };
   base.handlers['wordExport:deploySkill'] = () => orcaEnv.wordDeploySkill();
   base.handlers['wordExport:removeSkill'] = () => orcaEnv.wordRemoveSkill();
   base.handlers['wordExport:skillDeployed'] = async () => ({
