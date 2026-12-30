@@ -117,6 +117,32 @@ export function typstArchiveFor(target) {
 	return { triple, ext: target.kind === 'zip' ? '.zip' : '.tar.xz' };
 }
 
+async function macSystemProxyArgs(signal) {
+	if (process.platform !== 'darwin') return [];
+	if (process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY || process.env.all_proxy || process.env.ALL_PROXY) {
+		return [];
+	}
+	try {
+		const raw = await runTool('scutil', ['--proxy'], signal, 3000);
+		const read = (key) => {
+			const m = new RegExp(`^\\s*${key}\\s*:\\s*(\\S+)`, 'm').exec(raw);
+			return m ? m[1] : '';
+		};
+		if (read('HTTPSEnable') === '1' && read('HTTPSProxy') && read('HTTPSPort')) {
+			return ['--proxy', `http://${read('HTTPSProxy')}:${read('HTTPSPort')}`];
+		}
+		if (read('HTTPEnable') === '1' && read('HTTPProxy') && read('HTTPPort')) {
+			return ['--proxy', `http://${read('HTTPProxy')}:${read('HTTPPort')}`];
+		}
+		if (read('SOCKSEnable') === '1' && read('SOCKSProxy') && read('SOCKSPort')) {
+			return ['--proxy', `socks5h://${read('SOCKSProxy')}:${read('SOCKSPort')}`];
+		}
+	} catch {
+		signal.throwIfAborted();
+	}
+	return [];
+}
+
 /** GitHub release 的 asset 清单（一次安装只问一次；限流时退回按名字直接拼） */
 const releaseAssets = new Map();
 async function assetsOf(repo, tag, signal) {
@@ -125,12 +151,14 @@ async function assetsOf(repo, tag, signal) {
 	if (releaseAssets.has(key)) return releaseAssets.get(key);
 	const url = `https://api.github.com/repos/${repo}/releases/tags/v${tag}`;
 	let json = null;
-	// 优先走 curl：跟随系统代理（macOS/Windows），避免 GUI 启动的 worker 里 Node fetch 直连卡死
+	// 优先走 curl：macOS 主动读取 scutil 系统代理，避免 GUI 启动的 worker 里无代理环境变量直连卡死
 	if (await hasCurl(signal)) {
 		try {
+			const proxyArgs = await macSystemProxyArgs(signal);
 			const raw = await runTool(
 				'curl',
 				[
+					...proxyArgs,
 					'-L',
 					'--fail',
 					'--silent',
@@ -294,7 +322,8 @@ async function hasCurl(signal) {
 }
 
 async function downloadViaCurl(url, dest, { signal, onProgress, total }) {
-	const args = ['-L', '--fail', '--silent', '--show-error', '--connect-timeout', '15', '--retry', '3', '--retry-delay', '2', '-C', '-', '-o', dest, url];
+	const proxyArgs = await macSystemProxyArgs(signal);
+	const args = [...proxyArgs, '-L', '--fail', '--silent', '--show-error', '--connect-timeout', '15', '--retry', '3', '--retry-delay', '2', '-C', '-', '-o', dest, url];
 	// curl 的进度在 stderr 上是一堆 \r，不如直接看落盘大小：稳定、也不依赖版本
 	let active = true;
 	const tick = setInterval(() => {
