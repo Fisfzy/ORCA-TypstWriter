@@ -18,8 +18,9 @@ const SKIP_SEGMENTS = new Set([
 
 /** 合并窗口：连续保存/批量生成文件时只发一批 */
 const DEBOUNCE_MS = 300;
-/** 一批最多带的变更数（超出丢多余的，只避免刷屏） */
+/** 大批变更分批下发，避免压垮文件系统或丢失路径 */
 const MAX_CHANGES = 200;
+const STAT_CONCURRENCY = 8;
 
 export class WorkspaceWatcher {
   /**
@@ -31,7 +32,8 @@ export class WorkspaceWatcher {
     this.logger = logger;
     this.watcher = null;
     this.root = null;
-    /** path -> 'added'|'updated'|'deleted'（后到的覆盖先到的） */
+    this.flushing = false;
+    /** path -> 'rename'|'change'，同一窗口内 rename 优先 */
     this.pending = new Map();
     this.timer = null;
     /** 本次 watch 启动的时间：用于区分"新文件"与"改老文件"（fs.watch 两者都报 change） */
@@ -55,11 +57,11 @@ export class WorkspaceWatcher {
     this.root = root || null;
     if (!this.root || !existsSync(this.root)) return;
     this.startedAt = Date.now();
-    this.seen.clear();
     try {
-        this.watcher = watch(this.root, { recursive: true, persistent: false }, (eventType, filename) => {
-          void this.#onEvent(eventType, filename);
-        });
+      const watcher = watch(this.root, { recursive: true, persistent: false }, (eventType, filename) => {
+        if (this.watcher === watcher) this.#onEvent(eventType, filename);
+      });
+      this.watcher = watcher;
       this.watcher.on('error', (e) => {
         this.#log(`[watch] watcher error root=${this.root}: ${e?.message || e}`);
       });
@@ -71,7 +73,7 @@ export class WorkspaceWatcher {
     }
   }
 
-  async #onEvent(eventType, filename) {
+  #onEvent(eventType, filename) {
     if (!filename) return;
     const root = this.root;
     if (!root) return;
@@ -79,10 +81,13 @@ export class WorkspaceWatcher {
     const segs = rel.split(/[\\/]/);
     if (segs.some((s) => SKIP_SEGMENTS.has(s))) return;
     const full = join(root, rel);
-    // 异步 stat：宿主与整个 DSH 共用一条事件循环，批量生成文件时事件一阵一阵地来
-    const st = await stat(full, { bigint: false }).catch(() => null);
-    // 等 stat 的工夫监视可能已经停了或换了目录：丢掉过期的事件
-    if (this.root !== root) return;
+    if (this.pending.get(full) !== 'rename') this.pending.set(full, eventType);
+    this.#schedule();
+  }
+
+  async #classify(watcher, [full, eventType]) {
+    const st = await stat(full).catch(() => null);
+    if (this.watcher !== watcher) return;
     let type;
     if (eventType === 'rename') {
       type = st ? 'added' : 'deleted';
@@ -100,36 +105,42 @@ export class WorkspaceWatcher {
     }
     if (type === 'deleted') this.seen.delete(full);
     else this.seen.add(full);
-    // 新建文件通常先来 rename 再来 change：后到的 updated 不能把 added 降级（否则
-    // 文件树不会刷新出新文件）
-    const prev = this.pending.get(full);
-    if (prev === 'added' && type === 'updated') type = 'added';
-    this.pending.set(full, type);
-    this.#schedule();
+    return { type, path: full };
   }
 
   #schedule() {
-    if (this.timer) return;
+    if (this.timer || this.flushing) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.#flush();
+      void this.#flush();
     }, DEBOUNCE_MS);
     this.timer.unref?.();
   }
 
-  #flush() {
+  async #flush() {
     if (!this.pending.size) return;
-    const changes = [];
-    for (const [path, type] of this.pending) {
-      changes.push({ type, path });
-      if (changes.length >= MAX_CHANGES) break;
-    }
+    const watcher = this.watcher;
+    const entries = [...this.pending];
     this.pending.clear();
+    this.flushing = true;
     try {
-      this.emit('workspace:fs-changed', changes);
-      this.#log(`[watch] emit ${changes.length} change(s)`);
-    } catch {
-      /* ignore */
+      const changes = [];
+      for (let i = 0; i < entries.length; i += STAT_CONCURRENCY) {
+        const batch = entries.slice(i, i + STAT_CONCURRENCY);
+        const results = await Promise.all(batch.map((entry) => this.#classify(watcher, entry)));
+        if (this.watcher !== watcher) return;
+        changes.push(...results.filter(Boolean));
+        if (changes.length >= MAX_CHANGES) {
+          this.emit('workspace:fs-changed', changes.splice(0, MAX_CHANGES));
+          if (this.watcher !== watcher) return;
+        }
+      }
+      if (changes.length) this.emit('workspace:fs-changed', changes);
+    } catch (e) {
+      this.#log(`[watch] flush failed: ${e?.message || e}`);
+    } finally {
+      this.flushing = false;
+      if (this.pending.size) this.#schedule();
     }
   }
 
@@ -139,6 +150,7 @@ export class WorkspaceWatcher {
       this.timer = null;
     }
     this.pending.clear();
+    this.seen.clear();
     const watcher = this.watcher;
     this.watcher = null;
     this.root = null;

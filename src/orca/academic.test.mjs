@@ -1,7 +1,7 @@
 // The academic features ported from dsh-typwriter: Local History, Zotero through Better BibTeX,
 // citation lookups (DOI / ISBN / PMID / title search) and templates with the Typst Universe gallery,
-// each through its RPC wiring in orca-rpc.js. Every server is a loopback mock on a port of its own
-// and every folder a temp folder: nothing here reaches the network or the developer's own data.
+// each through its RPC wiring in orca-rpc.js. Servers are loopback mocks (in-memory when listen
+// is denied) and every folder a temp folder. Nothing here reaches a real service.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -56,26 +56,63 @@ const write = async (base, rel, text) => {
   return abs;
 };
 
+// Keep the HTTP integration path where possible. Sandboxes that forbid listening can
+// exercise the same routes and assertions through the hosts' injected fetch instead.
+const inMemory = new Map();
+let nextOrigin = 0;
+async function listen(server) {
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${server.address().port}`;
+  } catch (err) {
+    if (err.code !== 'EPERM' && err.code !== 'EACCES') throw err;
+    return null;
+  }
+}
+
+async function fetch(input, init) {
+  const url = new URL(input);
+  if (url.origin === 'http://closed.invalid') throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+  const serve = inMemory.get(url.origin);
+  if (!serve) return globalThis.fetch(input, init);
+  const req = new Request(input, init);
+  const { status, headers, body } = serve(url, { method: req.method, headers: Object.fromEntries(req.headers) }, await req.text());
+  return new Response(body, { status, headers });
+}
+
 /**
  * A server on 127.0.0.1 with a port of its own. `routes` maps a path prefix to an answer
  * ({ status?, type?, body }); a prefix ending in "/" matches everything under it.
  */
 async function mockServer(t, routes) {
   const hits = [];
+  function serve(url, req, body) {
+    hits.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, headers: req.headers });
+    const route = Object.entries(routes).find(([prefix]) => url.pathname === prefix || url.pathname.startsWith(prefix.endsWith('/') ? prefix : prefix + '/'));
+    const answer = route ? route[1](url, req, body) : { status: 404, body: 'no route' };
+    return {
+      status: answer.status ?? 200,
+      headers: { 'content-type': answer.type ?? 'application/json' },
+      body: Buffer.isBuffer(answer.body) || typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body)
+    };
+  }
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      hits.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, headers: req.headers });
-      const route = Object.entries(routes).find(([prefix]) => url.pathname === prefix || url.pathname.startsWith(prefix.endsWith('/') ? prefix : prefix + '/'));
-      const answer = route ? route[1](url, req, body) : { status: 404, body: 'no route' };
-      res.writeHead(answer.status ?? 200, { 'content-type': answer.type ?? 'application/json' });
-      res.end(Buffer.isBuffer(answer.body) ? answer.body : typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body));
+      const answer = serve(url, req, body);
+      res.writeHead(answer.status, answer.headers);
+      res.end(answer.body);
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const origin = `http://127.0.0.1:${server.address().port}`;
+  const origin = await listen(server);
+  if (!origin) {
+    const key = `http://mock-${++nextOrigin}.invalid`;
+    inMemory.set(key, serve);
+    t.after(() => inMemory.delete(key));
+    return { origin: key, hits };
+  }
   t.after(() => new Promise((r) => server.close(r)));
   return { origin, hits };
 }
@@ -83,10 +120,10 @@ async function mockServer(t, routes) {
 /** an address nothing listens on, for "offline" answers */
 async function closedOrigin() {
   const server = createServer();
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const { port } = server.address();
+  const origin = await listen(server);
+  if (!origin) return 'http://closed.invalid';
   await new Promise((r) => server.close(r));
-  return `http://127.0.0.1:${port}`;
+  return origin;
 }
 
 const MINUTE = 60_000;
@@ -284,6 +321,73 @@ test('Local History rebuilds a lost listing from the copies, measures itself, an
   assert.deepEqual(await h.list(file), []);
 });
 
+// ---- Response limits and failures ----------------------------------------------------------------------
+
+test('academic fetches reject advertised and streamed oversize bodies and cancel the source', async (t) => {
+  const dir = await tempDir(t, 'typwriter-limits-');
+  const mb = 1024 * 1024;
+  const ua = 'Typwriter/test';
+  clearTemplateIndexCache();
+  t.after(clearTemplateIndexCache);
+  for (const [name, limit, request] of [
+    ['BibTeX', mb, (fetch) => lookupDoi('10.1000/test', fetch, ua)],
+    ['registry', 4 * mb, (fetch) => lookupPmid('123', fetch, ua)],
+    ['probe', 64 * 1024, (fetch) => zoteroProbe({ fetch })],
+    ['search', 16 * mb, (fetch) => zoteroSearch('', { fetch })],
+    ['index', 16 * mb, (fetch) => fetchTemplateIndex(fetch, ua)],
+    ['thumbnail', 2 * mb, (fetch) => fetchThumbnail(fetch, ua, 'abc', '1.2.3')],
+    ['archive', 64 * mb, (fetch) => unpackUniverseTemplate(fetch, ua, 'abc', '1.2.3', dir)]
+  ]) {
+    for (const advertised of [limit + 1, 1]) {
+      let reads = 0;
+      let cancelled = false;
+      const stream = new ReadableStream({
+        pull(controller) {
+          // Neither chunk alone exceeds the limit. Stop on the second, before EOF.
+          if (++reads > 2) controller.close();
+          else controller.enqueue(new Uint8Array(reads === 1 ? 1 : limit));
+        },
+        cancel() { cancelled = true; }
+      }, { highWaterMark: 0 });
+      const response = new Response(stream, { headers: { 'content-length': String(advertised), 'content-type': 'image/webp' } });
+      const result = request(async () => response);
+      if (name === 'archive') await assert.rejects(result, /failed to download package .*too large/i);
+      else {
+        const answer = await result;
+        assert.equal(answer.ok, false, name);
+        if (name !== 'thumbnail') assert.match(answer.error, /too large/i, name);
+      }
+      assert.equal(reads, advertised > limit ? 0 : 2, name);
+      assert.equal(cancelled, true, name);
+    }
+  }
+  assert.deepEqual(await readdir(dir), []);
+});
+
+test('citation lookups distinguish a timed out or broken stream from invalid JSON and an unavailable service', async () => {
+  const broken = (error) => async () => new Response(new ReadableStream({ pull(c) { c.error(error); } }));
+  const timeout = broken(new DOMException('deadline', 'TimeoutError'));
+  const aborted = broken(new DOMException('aborted', 'AbortError'));
+  const dropped = broken(new TypeError('connection reset'));
+  const badJson = async () => new Response('{');
+  const ua = 'Typwriter/test';
+  const timedOut = { ok: false, reason: 'offline', error: 'Request timed out' };
+  assert.deepEqual(await lookupDoi('10.1000/test', timeout, ua), timedOut);
+  assert.deepEqual(await lookupPmid('123', aborted, ua), timedOut);
+  assert.deepEqual(await lookupPmid('123', dropped, ua), { ok: false, reason: 'offline', error: 'connection reset' });
+  assert.deepEqual(await lookupPmid('123', badJson, ua), { ok: false, reason: 'failed', error: 'not JSON' });
+  assert.deepEqual(await searchWorks('test', (url) => url.includes('crossref') ? badJson() : timeout(), ua), timedOut);
+
+  assert.deepEqual(await zoteroProbe({ fetch: timeout }), { ok: false, running: true, bbt: false, error: 'Zotero request timed out' });
+  const connectTimeout = async () => { throw new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); };
+  assert.match((await zoteroProbe({ fetch: connectTimeout })).error, /timed out/i);
+  assert.match((await zoteroProbe({ fetch: async () => { throw new TypeError('network down'); } })).error, /network error/i);
+  assert.match((await zoteroSearch('', { fetch: dropped })).error, /network error.*connection reset/i);
+  assert.match((await zoteroSearch('', { fetch: badJson })).error, /invalid JSON/i);
+  assert.match((await zoteroExport(['key'], 'bib', { fetch: aborted })).error, /timed out/i);
+  assert.match((await zoteroSearch('', { fetch: async () => new Response(null, { status: 503 }) })).error, /503/);
+});
+
 // ---- Zotero through Better BibTeX ----------------------------------------------------------------------
 
 test('zoteroProbe tells Zotero up, Better BibTeX ready, and nothing listening apart', async (t) => {
@@ -291,12 +395,13 @@ test('zoteroProbe tells Zotero up, Better BibTeX ready, and nothing listening ap
   const { origin } = await mockServer(t, {
     '/better-bibtex/cayw': () => (mode === 'ready' ? { body: 'ready' } : mode === 'zotero' ? { status: 404, body: 'no' } : { status: 500 })
   });
-  assert.deepEqual(await zoteroProbe({ base: `${origin}/better-bibtex` }), { ok: true, running: true, bbt: true });
+  const opts = { fetch, base: `${origin}/better-bibtex` };
+  assert.deepEqual(await zoteroProbe(opts), { ok: true, running: true, bbt: true });
   mode = 'zotero';
-  assert.deepEqual(await zoteroProbe({ base: `${origin}/better-bibtex` }), { ok: true, running: true, bbt: false });
+  assert.deepEqual(await zoteroProbe(opts), { ok: true, running: true, bbt: false });
   mode = 'error';
-  assert.deepEqual(await zoteroProbe({ base: `${origin}/better-bibtex` }), { ok: true, running: true, bbt: false });
-  assert.deepEqual(await zoteroProbe({ base: `${await closedOrigin()}/better-bibtex` }), { ok: true, running: false, bbt: false });
+  assert.deepEqual(await zoteroProbe(opts), { ok: false, running: true, bbt: false, error: 'Zotero answered 500' });
+  assert.deepEqual(await zoteroProbe({ fetch, base: `${await closedOrigin()}/better-bibtex` }), { ok: true, running: false, bbt: false });
   assert.equal(ZOTERO_BASE, 'http://127.0.0.1:23119/better-bibtex');
 });
 
@@ -306,7 +411,10 @@ test('zoteroSearch and zoteroExport speak Better BibTeX JSON-RPC, cutting the an
     { 'citation-key': 'smith2020', title: 'A paper', author: [{ literal: 'World Health Organization' }, { family: 'Doe' }], issued: { 'date-parts': [['2020', 3]] } },
     { title: 'no citekey, no use' },
     { citekey: 'bad', title: 42, author: 'not a list' },
-    ...Array.from({ length: ZOTERO_MAX_ITEMS }, (_, i) => ({ citekey: `k${i}`, title: `t${i}` }))
+    ...Array.from({ length: ZOTERO_MAX_ITEMS - 3 }, (_, i) => ({ citekey: `k${i}`, title: `t${i}` })),
+    // This year throws on string conversion. The picker must stop before mapping row 101.
+    { citekey: 'past-limit', issued: { 'date-parts': [[{ toString: null }]] } },
+    ...Array.from({ length: 1398 }, (_, i) => ({ citekey: `unused${i}` }))
   ];
   let result = library;
   let fail = null;
@@ -319,11 +427,12 @@ test('zoteroSearch and zoteroExport speak Better BibTeX JSON-RPC, cutting the an
       return { status: 404, body: {} };
     }
   });
-  const opts = { base: `${origin}/better-bibtex` };
+  const opts = { fetch, base: `${origin}/better-bibtex` };
 
   const found = await zoteroSearch('  tex  ', opts);
   assert.equal(found.ok, true);
   assert.equal(found.items.length, ZOTERO_MAX_ITEMS);
+  assert.equal(found.items.at(-1).citekey, `k${ZOTERO_MAX_ITEMS - 4}`);
   assert.deepEqual(found.items[0], { citekey: 'knuth1984', title: 'The TeXbook', author: 'Knuth', year: '1984' });
   assert.deepEqual(found.items[1], { citekey: 'smith2020', title: 'A paper', author: 'World Health Organization, Doe', year: '2020' });
   assert.equal(found.items.some((i) => i.title === 'no citekey, no use'), false);
@@ -346,7 +455,7 @@ test('zoteroSearch and zoteroExport speak Better BibTeX JSON-RPC, cutting the an
   fail = () => ({ status: 500, body: 'broken' });
   assert.deepEqual(await zoteroSearch('x', opts), { ok: false, error: 'Zotero answered 500' });
   fail = null;
-  const down = await zoteroSearch('x', { base: `${await closedOrigin()}/better-bibtex` });
+  const down = await zoteroSearch('x', { fetch, base: `${await closedOrigin()}/better-bibtex` });
   assert.equal(down.ok, false);
   assert.equal(typeof down.error, 'string');
 
@@ -827,7 +936,11 @@ test('the Typst Universe index is cut to templates the installed Typst can build
     }
   });
   const eps = { index: `${origin}/preview/index.json`, thumbnails: `${origin}/preview/thumbnails`, packages: `${origin}/preview/packages` };
-  const got = await fetchTemplateIndex(fetch, 'Typwriter/test', '0.15.1', eps);
+  const [got, unfiltered] = await Promise.all([
+    fetchTemplateIndex(fetch, 'Typwriter/test', '0.15.1', eps),
+    fetchTemplateIndex(fetch, 'Typwriter/test', null, eps)
+  ]);
+  assert.deepEqual(unfiltered.templates.map((x) => x.name), ['modern-cv', 'pre0', 'thesis']);
   assert.equal(got.ok, true);
   assert.deepEqual(got.templates.map((x) => x.name), ['modern-cv', 'pre0']);
   assert.equal(served, 1);
@@ -861,7 +974,7 @@ test('the Typst Universe index is cut to templates the installed Typst can build
   // thumbnails, as bytes; the addresses are built strictly from the name and version
   const thumbs = await mockServer(t, { '/preview/thumbnails/': () => ({ body: Buffer.from([1, 2, 3, 4]), type: 'image/webp' }) });
   const withThumbs = { ...eps, thumbnails: `${thumbs.origin}/preview/thumbnails` };
-  assert.deepEqual(await fetchThumbnail(fetch, 'Typwriter/test', 'modern-cv', '1.1.0', withThumbs), { ok: true, bytes: new Uint8Array([1, 2, 3, 4]), type: 'image/webp' });
+  assert.deepEqual(await fetchThumbnail(fetch, 'Typwriter/test', 'modern-cv', '1.1.0', withThumbs), { ok: true, bytes: { base64: 'AQIDBA==' }, type: 'image/webp' });
   assert.equal(thumbs.hits.at(-1).path, '/preview/thumbnails/modern-cv-1.1.0-small.webp');
   assert.deepEqual(await fetchThumbnail(fetch, 'Typwriter/test', 'modern-cv', '1.0', withThumbs), { ok: false });
   assert.deepEqual(await fetchThumbnail(fetch, 'Typwriter/test', '../x', '1.0.0', withThumbs), { ok: false });
@@ -973,6 +1086,7 @@ async function wired(t, extra = {}) {
     save: async () => {}
   };
   const dispatch = createOrcaDispatch({
+    fetch,
     store,
     terminals: {},
     lsp: {},

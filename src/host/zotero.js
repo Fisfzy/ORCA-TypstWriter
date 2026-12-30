@@ -15,14 +15,27 @@
 // and wedged itself when the window went unnoticed. Searching and picking inside the app keeps
 // the whole flow visible and lock-free.
 
+import { text } from 'node:stream/consumers';
+import { discardBody, isTimeout, limitedBody } from './doi.js';
+
 export const ZOTERO_BASE = 'http://127.0.0.1:23119/better-bibtex';
 
 /** the matches a picker row shows, at most this many: "the whole library" can be thousands */
 export const ZOTERO_MAX_ITEMS = 100;
 
-const message = (err) => (err instanceof Error ? err.message : String(err));
+const PROBE_BYTES = 64 * 1024;
+const RPC_BYTES = 16 * 1024 * 1024;
+const refused = (err) => (err?.cause?.code ?? err?.code) === 'ECONNREFUSED';
 
-/** one JSON-RPC call to Better BibTeX; { result, error } as the server answered, never thrown */
+function message(err) {
+  if (refused(err)) return 'Zotero is not running';
+  if (isTimeout(err)) return 'Zotero request timed out';
+  if (err instanceof SyntaxError) return 'Zotero returned invalid JSON';
+  if (err instanceof RangeError) return err.message;
+  return `Zotero network error: ${err instanceof Error ? err.message : String(err)}`;
+}
+
+/** One JSON-RPC call to Better BibTeX. The deadline covers both headers and body. */
 async function rpc(base, method, params, fetch, timeoutMs) {
   const res = await fetch(`${base}/json-rpc`, {
     method: 'POST',
@@ -30,22 +43,31 @@ async function rpc(base, method, params, fetch, timeoutMs) {
     body: JSON.stringify({ jsonrpc: '2.0', method, params }),
     signal: AbortSignal.timeout(timeoutMs)
   });
-  if (!res.ok) return { http: res.status };
-  return (await res.json()) ?? {};
+  if (!res.ok) {
+    discardBody(res);
+    return { http: res.status };
+  }
+  return JSON.parse(await text(limitedBody(res, RPC_BYTES))) ?? {};
 }
 
 /**
  * running: the port answered at all (Zotero's connector server). bbt: the better-bibtex route
- * exists AND reports ready - a plain Zotero answers the port but 404s the path. Never fails:
- * "not running" is an answer, not an error.
+ * exists AND reports ready - a plain Zotero answers the port but 404s the path. Only a
+ * refused connection means nothing is listening. A slow or broken service is a probe error.
  */
 export async function zoteroProbe({ fetch = globalThis.fetch, base = ZOTERO_BASE } = {}) {
+  let res;
   try {
-    const res = await fetch(`${base}/cayw?probe=1`, { signal: AbortSignal.timeout(2000) });
-    const text = await res.text();
-    return { ok: true, running: true, bbt: res.ok && /ready/i.test(text) };
-  } catch {
-    return { ok: true, running: false, bbt: false };
+    res = await fetch(`${base}/cayw?probe=1`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) {
+      discardBody(res);
+      if (res.status === 404) return { ok: true, running: true, bbt: false };
+      return { ok: false, running: true, bbt: false, error: `Zotero answered ${res.status}` };
+    }
+    return { ok: true, running: true, bbt: /ready/i.test(await text(limitedBody(res, PROBE_BYTES))) };
+  } catch (err) {
+    if (!res && refused(err)) return { ok: true, running: false, bbt: false };
+    return { ok: false, running: Boolean(res), bbt: false, error: message(err) };
   }
 }
 
@@ -61,22 +83,20 @@ export async function zoteroSearch(query, { fetch = globalThis.fetch, base = ZOT
     const answer = await rpc(base, 'item.search', [q], fetch, 10_000);
     if (answer.http) return { ok: false, error: `Zotero answered ${answer.http}` };
     if (answer.error) return { ok: false, error: answer.error.message ?? 'search failed' };
-    const items = (Array.isArray(answer.result) ? answer.result : [])
-      .map((raw) => {
-        const o = raw && typeof raw === 'object' ? raw : {};
-        const citekey = typeof o.citekey === 'string' ? o.citekey : typeof o['citation-key'] === 'string' ? o['citation-key'] : '';
-        const authors = Array.isArray(o.author) ? o.author : [];
-        const author = authors
-          .map((a) => (a && typeof a === 'object' ? (typeof a.family === 'string' ? a.family : typeof a.literal === 'string' ? a.literal : '') : ''))
-          .filter(Boolean)
-          .join(', ');
-        const issued = o.issued && typeof o.issued === 'object' ? o.issued : undefined;
-        const parts = issued?.['date-parts'];
-        const year = String(parts?.[0]?.[0] ?? '');
-        return { citekey, title: typeof o.title === 'string' ? o.title : '', author, year };
-      })
-      .filter((i) => i.citekey)
-      .slice(0, ZOTERO_MAX_ITEMS);
+    const items = [];
+    for (const o of Array.isArray(answer.result) ? answer.result : []) {
+      if (!o || typeof o !== 'object') continue;
+      const citekey = typeof o.citekey === 'string' ? o.citekey : typeof o['citation-key'] === 'string' ? o['citation-key'] : '';
+      if (!citekey) continue;
+      const authors = Array.isArray(o.author) ? o.author : [];
+      const author = authors
+        .map((a) => (typeof a?.family === 'string' ? a.family : typeof a?.literal === 'string' ? a.literal : ''))
+        .filter(Boolean)
+        .join(', ');
+      const year = String(o.issued?.['date-parts']?.[0]?.[0] ?? '');
+      items.push({ citekey, title: typeof o.title === 'string' ? o.title : '', author, year });
+      if (items.length === ZOTERO_MAX_ITEMS) break;
+    }
     return { ok: true, items };
   } catch (err) {
     return { ok: false, error: message(err) };

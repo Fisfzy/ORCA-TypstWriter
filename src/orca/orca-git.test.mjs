@@ -336,6 +336,39 @@ test('gitDiscard restores tracked files; gitRestore writes an old version forwar
   assert.deepEqual(await git.gitRestore(root, c1, ''), { ok: false, error: 'A message is required' });
 });
 
+test('gitRestore refuses a failed untracked or ignored check before touching the tree', needsGit, async (t) => {
+  if (process.platform === 'win32') return t.skip('uses a POSIX git wrapper');
+  const s = await sandbox(t);
+  await initRepo(s);
+  const file = await s.write('draft.typ', 'old');
+  const old = await commitAll(s, 'add');
+  await unlink(file);
+  await s.write('main.typ', 'main');
+  const head = await commitAll(s, 'remove');
+  await writeFile(file, 'unsaved');
+  await writeFile(join(s.outside, 'git'), [
+    '#!/bin/sh',
+    'case " $* " in',
+    '  *" ls-files "*" --ignored "*) kind=ignored ;;',
+    '  *" ls-files "*) kind=ordinary ;;',
+    'esac',
+    'if [ "$kind" = "$FAIL_CHECK" ]; then echo "failed $kind" >&2; exit 1; fi',
+    'PATH="$REAL_PATH" exec git "$@"'
+  ].join('\n'), { mode: 0o755 });
+  for (const kind of ['ordinary', 'ignored']) {
+    await s.write('.gitignore', kind === 'ignored' ? 'draft.typ\n' : '');
+    const git = createOrcaGit({
+      allowedRoots: [s.root],
+      env: { ...s.env, PATH: s.outside, REAL_PATH: process.env.PATH, FAIL_CHECK: kind }
+    });
+    const r = await git.gitRestore(s.root, old, 'restore');
+    assert.equal(r.ok, false);
+    assert.equal(r.error, 'failed ' + kind);
+    assert.equal(await readFile(file, 'utf8'), 'unsaved');
+    assert.equal(s.sh(['rev-parse', 'HEAD']).trim(), head);
+  }
+});
+
 test('every root and file argument is confined to allowedRoots (EACCES)', needsGit, async (t) => {
   const s = await sandbox(t);
   const { git, root, outside } = s;
@@ -729,6 +762,49 @@ test('gitClone lands a repository inside the allowed root, reports progress, and
   assert.deepEqual(await git.gitCancelClone(), { ok: true });
 });
 
+test('a clone reserves its target before the first await and honours cancellation during validation', needsGit, async (t) => {
+  const s = await sandbox(t);
+  if (/\s/.test(s.base)) return t.skip('the temp folder path contains whitespace');
+  const url = 'file://' + s.outside;
+  const first = s.git.gitClone(url, s.root, 'same');
+  const second = s.git.gitClone(url, s.root, 'same');
+  await s.git.gitCancelClone();
+  assert.equal((await second).failure, 'busy');
+  assert.equal((await first).failure, 'cancelled');
+  assert.deepEqual(await readdir(s.root), []);
+  await s.write('same/main.typ', 'mine');
+  assert.equal((await s.git.gitClone(url, s.root, 'same')).failure, 'exists');
+  assert.equal(await readFile(join(s.root, 'same/main.typ'), 'utf8'), 'mine');
+});
+
+test('a timed out git command kills a helper that ignores TERM even after git exits', async (t) => {
+  if (process.platform === 'win32') return t.skip('uses POSIX process groups');
+  const s = await sandbox(t);
+  const file = join(s.root, 'helper.pid');
+  await writeFile(join(s.outside, 'git'), [
+    '#!/bin/sh',
+    '(trap "" TERM; exec sleep 10) </dev/null >/dev/null 2>&1 &',
+    'echo $! > helper.pid',
+    'wait'
+  ].join('\n'), { mode: 0o755 });
+  s.env.PATH = s.outside + ':' + process.env.PATH;
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => schedule(fn, ms === 120_000 ? 300 : ms, ...args));
+  const r = await s.git.gitStatus(s.root);
+  assert.equal(r.ok, false);
+  const pid = Number(await readFile(file, 'utf8'));
+  for (let i = 0; i < 50; i++) {
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      assert.equal(e.code, 'ESRCH');
+      return;
+    }
+    await new Promise((resolve) => schedule(resolve, 20));
+  }
+  assert.fail('git helper survived timeout');
+});
+
 test('gitCancelClone stops a running clone and leaves nothing behind', needsGit, async (t) => {
   const s = await sandbox(t);
   if (/\s/.test(s.base)) return t.skip('the temp folder path contains whitespace');
@@ -899,6 +975,45 @@ test('pure helpers: porcelain v2, revisions, branch and remote names, push failu
   const entries = Array.from({ length: 3 }, (_, i) => ({ path: join('r', 'big', `${i}`), x: '?', y: '?' }));
   assert.deepEqual(collapseUntracked(entries, [join('r', 'big')], 3), [{ path: join('r', 'big'), x: '?', y: '?', files: 3 }]);
   assert.deepEqual(capRows([1, 2, 3, 4], (n) => n === 4, 2), { rows: [1, 4], truncated: 4 });
+});
+
+test('untracked folder counts preserve row order, boundaries and priority at scale', () => {
+  const row = (path) => ({ path, x: '?', y: '?' });
+  const tracked = { path: join('a', 'tracked'), x: 'M', y: ' ' };
+  const nested = join('a', 'b');
+  const other = row(join('ab', 'one'));
+  const entries = [row(join(nested, 'one')), tracked, other, row(join(nested, 'two')), row(join('a', 'three'))];
+  assert.deepEqual(collapseUntracked(entries, [nested, 'a'], 2), [
+    { ...row(nested), files: 2 }, tracked, other, { ...row('a'), files: 3 }
+  ]);
+  assert.deepEqual(collapseUntracked(entries, [nested, 'a'], 3), [{ ...row('a'), files: 3 }, tracked, other]);
+  const folders = Array.from({ length: 4000 }, (_, i) => join('project', String(i)));
+  const files = folders.map((dir) => row(join(dir, 'sub', 'file')));
+  assert.equal(collapseUntracked(files, folders, 2), files);
+  assert.deepEqual(collapseUntracked(files, folders, 1), folders.map((dir) => ({ ...row(dir), files: 1 })));
+});
+
+test('repository answers expire and a burst of distinct folders evicts the oldest', needsGit, async (t) => {
+  const s = await sandbox(t);
+  gitRecheck();
+  t.after(gitRecheck);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const check = async (name) => {
+    const folder = join(s.root, String(name));
+    await mkdir(folder);
+    assert.equal((await s.git.gitStatus(folder)).reason, 'not-a-repo');
+    return folder;
+  };
+  const first = await check('first');
+  s.sh(['init', '-q'], first);
+  assert.equal((await s.git.gitStatus(first)).reason, 'not-a-repo');
+  for (let i = 0; i < 128; i += 8) await Promise.all(Array.from({ length: 8 }, (_, j) => check(i + j)));
+  assert.equal((await s.git.gitStatus(first)).ok, true);
+  const last = await check('last');
+  s.sh(['init', '-q'], last);
+  now += 3000;
+  assert.equal((await s.git.gitStatus(last)).ok, true);
 });
 
 test('every git channel maps to an engine method and is exposed by the browser shim', async () => {

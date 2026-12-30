@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { copyFile, link, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import test from 'node:test';
 
+import { LocalHistory } from '../host/localHistory.js';
 import { OrcaTypwriterHostServer } from './host-server.js';
 
 /** A pause that never keeps the test process alive on its own. */
@@ -328,4 +331,174 @@ test('host-server close() stops everything else when one part will not stop, and
   assert.equal(srv.previewServer.server, null);
   assert.equal(srv.orcaSession.closed, true);
   await waitFor(async () => /close: terminals did not stop: terminals stuck/.test(await readFile(srv.logger.file, 'utf8')), 'the log line');
+});
+
+// Drive the real HTTP request handler without a socket. Tests can control exactly
+// when the response becomes writable again, or close it while a read is pending.
+async function inMemoryHost(t) {
+  const srv = await newHost(t, 0);
+  t.mock.method(Server.prototype, 'listen', function () {
+    this.address = () => ({ port: 24780 });
+    queueMicrotask(() => this.emit('listening'));
+    return this;
+  });
+  await srv.start();
+  function request(route, body) {
+    const req = Readable.from(body ? [Buffer.from(body)] : []);
+    req.method = body ? 'POST' : 'GET';
+    req.url = '/typwriter/api/' + route;
+    req.headers = { host: '127.0.0.1:24780', 'content-type': 'application/json', 'x-typwriter-token': srv.authToken };
+    const res = new EventEmitter();
+    res.writeHead = (code) => { res.statusCode = code; return res; };
+    res.frames = [];
+    res.write = (frame) => { res.frames.push(frame); return false; };
+    res.destroy = () => { res.destroyed = true; res.emit('close'); };
+    res.done = new Promise((resolve) => {
+      res.end = (text) => resolve(text ? JSON.parse(text) : null);
+    });
+    srv.server.emit('request', req, res);
+    return res;
+  }
+  return { srv, request };
+}
+
+test('PDF saves claim names exclusively, including the last available suffix', async (t) => {
+  const { srv, request } = await inMemoryHost(t);
+  const save = (body) => request('pdf-save?name=paper.pdf', body);
+  const results = await Promise.all(['one', 'two', 'three'].map((body) => save(body).done));
+  assert.equal(new Set(results.map((r) => r.path)).size, 3);
+  assert.deepEqual(await Promise.all(results.map((r) => readFile(r.path, 'utf8'))), ['one', 'two', 'three']);
+  const dir = join(srv.dataRoot, 'exports');
+  for (let i = 3; i < 999; i += 12) {
+    await Promise.all(Array.from({ length: 12 }, (_, j) => writeFile(join(dir, 'paper (' + (i + j) + ').pdf'), 'existing')));
+  }
+  const last = await save('last').done;
+  assert.equal(last.path, join(dir, 'paper (999).pdf'));
+  const full = save('too many');
+  const result = await full.done;
+  assert.equal(full.statusCode, 409);
+  assert.equal(result.saved, false);
+  assert.ok(result.error);
+  assert.equal(await readFile(last.path, 'utf8'), 'last');
+});
+
+test('SSE queues only after a blocked write, resumes in order and evicts only the stalled client', async (t) => {
+  const { srv, request } = await inMemoryHost(t);
+  srv.emit('before', 1);
+  const slow = request('events');
+  const other = request('events');
+  other.write = (frame) => { other.frames.push(frame); return true; };
+  other.emit('drain');
+  srv.emit('during', 2);
+  assert.deepEqual(slow.frames, [': typwriter events\n\n']);
+  assert.equal(slow.listenerCount('drain'), 1);
+  slow.emit('drain');
+  assert.deepEqual(slow.frames.slice(1), ['event: before\ndata: 1\n\n']);
+  slow.emit('drain');
+  assert.equal(slow.frames[2], 'event: during\ndata: 2\n\n');
+  srv.emit('large', '中'.repeat(180_000));
+  assert.equal(srv.clients.size, 2);
+  srv.emit('large', '中'.repeat(180_000));
+  assert.equal(slow.destroyed, true);
+  assert.equal(slow.listenerCount('drain'), 0);
+  assert.equal(srv.clients.size, 1);
+  assert.equal(srv.pingTimers.size, 1);
+  assert.equal(other.frames.length, 4);
+  other.destroy();
+  assert.equal(srv.pingTimers.size, 0);
+});
+
+test('disconnected RPC reads share work with retries, but distinct arguments and writes run separately', async (t) => {
+  const { srv, request } = await inMemoryHost(t);
+  const rpc = (fn, arg) => request('rpc', JSON.stringify({ fn, args: [arg] }));
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const calls = [];
+  srv.dispatch.call = async (fn, [arg]) => {
+    calls.push([fn, arg]);
+    if (arg === 'slow') await gate;
+    if (arg === 'fail') throw new Error('read failed');
+    return arg;
+  };
+  const dropped = rpc('fs:scan', 'slow');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  dropped.destroy();
+  const retry = rpc('fs:scan', 'slow');
+  assert.equal((await rpc('fs:scan', 'other').done).value, 'other');
+  assert.equal(calls.length, 2);
+  release();
+  assert.equal((await retry.done).value, 'slow');
+  assert.equal((await rpc('fs:scan', 'slow').done).value, 'slow');
+  assert.equal((await rpc('fs:scan', 'fail').done).ok, false);
+  assert.equal(srv.pendingReads.size, 0);
+  await Promise.all([rpc('fs:write', 'same').done, rpc('fs:write', 'same').done]);
+  assert.equal(calls.length, 6);
+});
+
+test('close waits for installer cancellation and disposes both history timers on every start', async (t) => {
+  const timeout = t.mock.method(globalThis, 'setTimeout');
+  const interval = t.mock.method(globalThis, 'setInterval');
+  const clearOnce = t.mock.method(globalThis, 'clearTimeout');
+  const clearDaily = t.mock.method(globalThis, 'clearInterval');
+  const { srv } = await inMemoryHost(t);
+  let cancelled = 0;
+  srv.installer.cancel = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    cancelled++;
+  };
+  for (let i = 1; i <= 2; i++) {
+    await srv.start();
+    await srv.close();
+    assert.equal(cancelled, i);
+    const timers = timeout.mock.calls.filter((c) => c.arguments[1] === 60_000);
+    const daily = interval.mock.calls.filter((c) => c.arguments[1] === 86_400_000);
+    assert.equal(timers.length, i);
+    assert.equal(daily.length, i);
+    assert.ok(clearOnce.mock.calls.some((c) => c.arguments[0] === timers.at(-1).result));
+    assert.ok(clearDaily.mock.calls.some((c) => c.arguments[0] === daily.at(-1).result));
+  }
+});
+
+test('status shares project walks and tool probes, then refreshes on configuration or install', async (t) => {
+  const srv = await newHost(t, 0);
+  const root = join(srv.dataRoot, 'paper');
+  await mkdir(root);
+  await writeFile(join(root, 'main.typ'), '= Title');
+  const files = srv.listProjectFiles(root);
+  assert.equal(srv.listProjectFiles(root), files);
+  assert.equal(await srv.detectMainTypFile(root), 'main.typ');
+  assert.deepEqual(await files, ['main.typ']);
+  const dirs = t.mock.method(srv.dispatch, 'getExtraBinDirs');
+  const pending = srv.probeToolchain();
+  assert.equal(srv.probeToolchain(), pending);
+  await pending;
+  assert.equal(srv.probeToolchain(), pending);
+  assert.equal(dirs.mock.callCount(), 1);
+  srv.setOrcaToolchainBinDir(root);
+  await srv.probeToolchain();
+  assert.equal(dirs.mock.callCount(), 2);
+  srv.installer.install = async () => ({ ok: true });
+  await srv.installToolchain();
+  await srv.probeToolchain();
+  assert.equal(dirs.mock.callCount(), 3);
+});
+
+test('history rejects oversize saves immediately and orders file updates around global maintenance', async (t) => {
+  const srv = await newHost(t, 0);
+  const history = new LocalHistory(join(srv.dataRoot, 'History'), { mergeWindowMs: 0, maxFileSize: 4, maxEntries: 24 });
+  const a = join(srv.dataRoot, 'a.typ');
+  const b = join(srv.dataRoot, 'b.typ');
+  const saves = Array.from({ length: 30 }, (_, i) => history.add(a, String(i), undefined, undefined, i));
+  const unrelated = history.add(b, 'b');
+  const prune = history.prune(31);
+  const oversize = history.add(a, '中文');
+  assert.equal(await Promise.race([oversize, prune]), null);
+  assert.equal(await Promise.race([unrelated, saves.at(-1)]), await unrelated);
+  const moved = history.move(a, b, false);
+  const afterMove = history.list(b);
+  await Promise.all([...saves, prune, moved]);
+  assert.deepEqual((await afterMove).map((entry) => entry.timestamp).slice(0, 24), Array.from({ length: 24 }, (_, i) => i + 6));
+  assert.equal(await history.usage(), 45);
+  assert.deepEqual(await history.list(a), []);
 });

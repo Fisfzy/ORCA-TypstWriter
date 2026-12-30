@@ -69,10 +69,23 @@ function dayOf(timestamp) {
   return new Date(timestamp).toDateString();
 }
 
+// Preserve order (including ties in snapshot timestamps) without opening every file at once.
+async function statCopies(items, pathOf, project) {
+  const out = [];
+  const batch = 16;
+  for (let i = 0; i < items.length; i += batch) {
+    const group = items.slice(i, i + batch);
+    const stats = await Promise.all(group.map((item) => stat(pathOf(item)).catch(() => null)));
+    stats.forEach((info, j) => {
+      if (info) out.push(project(group[j], info));
+    });
+  }
+  return out;
+}
+
 export class LocalHistory {
-  // one operation at a time: a save, a move and a restore can arrive together, and each rewrites
-  // entries.json from what it read
-  #chain = Promise.resolve();
+  #pending = new Map();
+  #barrier = Promise.resolve();
   #limits;
   #home;
   #base;
@@ -89,9 +102,23 @@ export class LocalHistory {
     return this.#home;
   }
 
+  // Only operations sharing an entries.json must wait for one another.
+  #queueFile(resource, op) {
+    const key = this.#key(resource);
+    const next = (this.#pending.get(key) ?? this.#barrier).then(op);
+    const release = () => {
+      if (this.#pending.get(key) === tail) this.#pending.delete(key);
+    };
+    const tail = next.then(release, release);
+    this.#pending.set(key, tail);
+    return next;
+  }
+
+  // Moves, scans and global mutations fence all preceding and subsequent file operations.
   #queue(op) {
-    const next = this.#chain.then(op, op);
-    this.#chain = next.catch(() => undefined);
+    const next = Promise.all([this.#barrier, ...this.#pending.values()]).then(op);
+    this.#pending.clear();
+    this.#barrier = next.then(() => undefined, () => undefined);
     return next;
   }
 
@@ -154,11 +181,12 @@ export class LocalHistory {
     const present = new Set(names);
     const entries = listed.filter((e) => present.has(e.id));
     const known = new Set(entries.map((e) => e.id));
-    for (const id of names) {
-      if (known.has(id)) continue;
-      const written = await stat(join(dir, id)).catch(() => null);
-      if (written) entries.push({ id, timestamp: written.mtimeMs });
-    }
+    const recovered = await statCopies(
+      names.filter((id) => !known.has(id)),
+      (id) => join(dir, id),
+      (id, info) => ({ id, timestamp: info.mtimeMs })
+    );
+    for (const entry of recovered) entries.push(entry);
     entries.sort((a, b) => a.timestamp - b.timestamp);
     return { version: 1, resource: path, entries };
   }
@@ -193,7 +221,8 @@ export class LocalHistory {
     });
     let excess = kept.length - this.#limits.maxEntries;
     const final = kept.filter((e) => !(excess > 0 && e !== newest && !named(e) && excess-- > 0));
-    const dropped = model.entries.filter((e) => !final.includes(e)).map((e) => e.id);
+    const retained = new Set(final);
+    const dropped = model.entries.filter((e) => !retained.has(e)).map((e) => e.id);
     model.entries = final;
     return dropped;
   }
@@ -207,9 +236,9 @@ export class LocalHistory {
    * less than 5 minutes old. Nothing when the file is over the size limit, or the content is what
    * the last entry already holds. Resolves to the entry, or null when nothing was kept.
    */
-  add(resource, content, source, sourceDescription, timestamp = Date.now()) {
-    return this.#queue(async () => {
-      if (Buffer.byteLength(content, 'utf8') > this.#limits.maxFileSize) return null;
+  async add(resource, content, source, sourceDescription, timestamp = Date.now()) {
+    if (Buffer.byteLength(content, 'utf8') > this.#limits.maxFileSize) return null;
+    return this.#queueFile(resource, async () => {
       const model = await this.#load(resource);
       const dir = this.#folder(resource);
       const last = model.entries.at(-1);
@@ -255,12 +284,12 @@ export class LocalHistory {
 
   /** oldest first, as VS Code keeps them */
   list(resource) {
-    return this.#queue(async () => (await this.#load(resource)).entries);
+    return this.#queueFile(resource, async () => (await this.#load(resource)).entries);
   }
 
   /** an entry's contents; null for an id the file's history does not list */
   read(resource, id) {
-    return this.#queue(async () => {
+    return this.#queueFile(resource, async () => {
       const model = await this.#load(resource);
       if (!model.entries.some((e) => e.id === id)) return null;
       return readFile(join(this.#folder(resource), id), 'utf8').catch(() => null);
@@ -268,7 +297,7 @@ export class LocalHistory {
   }
 
   remove(resource, id) {
-    return this.#queue(async () => {
+    return this.#queueFile(resource, async () => {
       const model = await this.#load(resource);
       const at = model.entries.findIndex((e) => e.id === id);
       if (at < 0) return false;
@@ -281,7 +310,7 @@ export class LocalHistory {
 
   /** VS Code's Rename: the entry's label, which is its source */
   rename(resource, id, label) {
-    return this.#queue(async () => {
+    return this.#queueFile(resource, async () => {
       const name = label.trim();
       const model = await this.#load(resource);
       const entry = model.entries.find((e) => e.id === id);
@@ -330,23 +359,30 @@ export class LocalHistory {
   }
 
   /** every copy on disk, with its size and the file it belongs to */
-  async #sizes() {
+  async #sizes(pruneAt) {
     let folders;
     try {
       folders = await readdir(this.#home);
     } catch {
       return [];
     }
-    const out = [];
+    const copies = [];
     for (const name of folders) {
       const resource = await this.#listedPath(name);
       if (resource === null) continue;
-      for (const entry of (await this.#load(resource)).entries) {
-        const s = await stat(join(this.#home, name, entry.id)).catch(() => null);
-        if (s) out.push({ resource, entry, size: s.size });
+      const model = await this.#load(resource);
+      if (pruneAt !== undefined) {
+        const before = model.entries.length;
+        await this.#trim(resource, model, pruneAt);
+        if (model.entries.length !== before) await this.#store(resource, model);
       }
+      for (const entry of model.entries) copies.push({ name, resource, entry });
     }
-    return out;
+    return statCopies(
+      copies,
+      ({ name, entry }) => join(this.#home, name, entry.id),
+      ({ resource, entry }, info) => ({ resource, entry, size: info.size })
+    );
   }
 
   /**
@@ -357,22 +393,7 @@ export class LocalHistory {
    */
   prune(now = Date.now()) {
     return this.#queue(async () => {
-      let folders;
-      try {
-        folders = await readdir(this.#home);
-      } catch {
-        return;
-      }
-      for (const name of folders) {
-        const resource = await this.#listedPath(name);
-        if (resource === null) continue;
-        const model = await this.#load(resource);
-        if (!model.entries.length) continue;
-        const before = model.entries.length;
-        await this.#trim(resource, model, now);
-        if (model.entries.length !== before) await this.#store(resource, model);
-      }
-      const copies = await this.#sizes();
+      const copies = await this.#sizes(now);
       let total = copies.reduce((sum, c) => sum + c.size, 0);
       if (total <= this.#limits.maxTotalBytes) return;
       const newest = new Map();

@@ -9,7 +9,7 @@
 // gitRestore(root, hash, message), gitSync(root, message), gitCombine(root, message).
 //
 // Sandbox rules, applied to every call:
-//   - git runs only through execFile('git', argv), never a shell, with windowsHide, a 32 MiB output
+//   - git runs only through spawn('git', argv), never a shell, with windowsHide, a 32 MiB output
 //     cap, GIT_TERMINAL_PROMPT=0 (nothing may wait on a terminal nobody can see), LC_ALL=C (failures
 //     are classified by git's English words) and `-c core.quotepath=false`, so a Chinese or otherwise
 //     non-ASCII paper path comes back exactly as it is on disk.
@@ -26,7 +26,7 @@
 //   - only a confinement violation throws (EACCES, as the fs:* handlers do); git failures resolve.
 //   - a clone (gitClone) lands only in a folder inside an allowed root, from an address that passed
 //     isRemoteUrl, behind `--`, and the folder must be new or empty: nothing is downloaded to be
-//     refused. Its --progress output is read as it runs (spawnGit, the same settings as runGit), so
+//     refused. Its --progress output is read as it runs, so
 //     the 32 MiB cap holds there too; cancelClone stops it and what it had downloaded goes.
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -48,6 +48,7 @@ const QUIET_FETCH_TIMEOUT_MS = 3 * 60_000;
 const CLONE_TIMEOUT_MS = 30 * 60_000;
 /** how long an answer to "is this folder a repository" is reused: status polls often */
 const REPO_RECHECK_MS = 3000;
+const REPO_CACHE_LIMIT = 128;
 /** Windows caps a command line at 32,767 characters */
 const MAX_CLI_LENGTH = 30000;
 /** a folder with at least this many new files is shown as one row */
@@ -91,6 +92,13 @@ const fold = (s) => (CASE_INSENSITIVE ? String(s).toLowerCase() : String(s));
 let gitMissing = false;
 const repoCache = new Map();
 
+// Refresh in insertion order so expired entries can be evicted from the front.
+function rememberRepo(key, value) {
+  repoCache.delete(key);
+  repoCache.set(key, { at: Date.now(), value });
+  if (repoCache.size > REPO_CACHE_LIMIT) repoCache.delete(repoCache.keys().next().value);
+}
+
 // ---- process ------------------------------------------------------------------------------------
 
 /**
@@ -116,85 +124,67 @@ function gitEnv(extra) {
   };
 }
 
-/** One git process. Never rejects: { ok, code, stdout, stderr, missing, timedOut, tooLarge, error }. */
-function runGit(args, { cwd, timeoutMs = READ_TIMEOUT_MS, env = null, net = false } = {}) {
-  const argv = [...BASE_CONFIG, ...(net ? NET_CONFIG : []), ...args];
-  return new Promise((done) => {
-    const settle = (fields) =>
-      done({ ok: false, code: null, stdout: '', stderr: '', missing: false, timedOut: false, tooLarge: false, error: null, timeoutMs, ...fields });
-    try {
-      execFile(
-        'git',
-        argv,
-        { cwd, windowsHide: true, maxBuffer: MAX_BUFFER, env: gitEnv(env), timeout: timeoutMs, encoding: 'utf8' },
-        (err, stdout, stderr) => {
-          const out = typeof stdout === 'string' ? stdout : String(stdout ?? '');
-          const errOut = typeof stderr === 'string' ? stderr : String(stderr ?? '');
-          if (!err) return settle({ ok: true, code: 0, stdout: out, stderr: errOut });
-          const tooLarge = err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-          settle({
-            code: typeof err.code === 'number' ? err.code : null,
-            stdout: out,
-            stderr: errOut,
-            // ENOENT is also what a cwd that vanished looks like; only a missing git counts
-            missing: err.code === 'ENOENT' && (!cwd || existsSync(cwd)),
-            timedOut: Boolean(err.killed) && !tooLarge,
-            tooLarge,
-            error: String(err.message || err).split(/\r?\n/)[0]
-          });
-        }
-      );
-    } catch (e) {
-      // argv git cannot even be given (a NUL byte, say)
-      settle({ error: String(e?.message || e) });
-    }
-  });
-}
-
 const textOf = (r) => `${r.stdout || ''}\n${r.stderr || ''}`;
 
-/**
- * One git process read as it runs, for a clone's --progress: the same argv, cwd, environment and
- * 32 MiB cap as runGit, with every line of stderr handed to `onLine` as it arrives. `onSpawn` gets
- * the child, so a cancel can stop it. Never rejects; settles like runGit, plus `cancelled`.
- */
-function spawnGit(args, { cwd, timeoutMs = READ_TIMEOUT_MS, env = null, net = false, onLine = null, onSpawn = null } = {}) {
+// A transport or hook can outlive git, even after closing its copy of the output pipes.
+// Keep the operation (and any clone lock) alive through escalation in that case too.
+async function stopGitTree(child) {
+  if (!child.pid) return;
+  const signal = (sig) => {
+    if (process.platform !== 'win32') {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch {
+        // The process group may already be gone or unavailable.
+      }
+    }
+    if (child.exitCode === null && child.signalCode === null) child.kill(sig);
+  };
+  if (process.platform === 'win32') {
+    await new Promise((resolve) => {
+      execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, timeout: 3000 }, resolve);
+    }).catch(() => {});
+  } else {
+    signal('SIGTERM');
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  signal('SIGKILL');
+  // A helper that escaped the group must not keep close waiting on inherited pipes.
+  child.stdout.destroy();
+  child.stderr.destroy();
+}
+
+/** One bounded git process. A clone also consumes progress lines and exposes a cancel handle. */
+function runGit(args, { cwd, timeoutMs = READ_TIMEOUT_MS, env = null, net = false, onLine = null, onSpawn = null } = {}) {
   const argv = [...BASE_CONFIG, ...(net ? NET_CONFIG : []), ...args];
   return new Promise((done) => {
     const settle = (fields) =>
       done({ ok: false, code: null, stdout: '', stderr: '', missing: false, timedOut: false, tooLarge: false, cancelled: false, error: null, timeoutMs, ...fields });
     let child;
     try {
-      child = spawn('git', argv, { cwd, windowsHide: true, env: gitEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn('git', argv, { cwd, detached: process.platform !== 'win32', windowsHide: true, env: gitEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
       // argv git cannot even be given (a NUL byte, say)
       return settle({ error: String(e?.message || e) });
     }
     let stopped = null;
-    // the cancel handle, in place before anyone can hold the child: what gitCancelClone reaches.
-    // Our end of the pipes goes too: a helper the clone started (a remote transport, an upload-pack)
-    // inherits them, and would hold `close` back until it is done, long after the clone is gone.
+    let stopping;
+    let closed = false;
     child.stop = (reason) => {
-      if (!stopped) stopped = reason;
-      child.kill();
-      child.stdout.destroy();
-      child.stderr.destroy();
+      if (closed || stopped) return;
+      stopped = reason;
+      stopping = stopGitTree(child);
     };
     onSpawn?.(child);
     let out = '';
     let err = '';
     let bytes = 0;
     let pending = '';
-    const take = (isOut) => (chunk) => {
-      bytes += chunk.length;
-      if (bytes > MAX_BUFFER) {
-        if (stopped !== 'maxbuffer') {
-          stopped = 'maxbuffer';
-          child.kill();
-        }
-        return;
-      }
-      const text = chunk.toString('utf8');
+    const take = (isOut) => (text) => {
+      if (stopped) return;
+      bytes += Buffer.byteLength(text);
+      if (bytes > MAX_BUFFER) return child.stop('maxbuffer');
       if (isOut) {
         out += text;
         return;
@@ -207,22 +197,24 @@ function spawnGit(args, { cwd, timeoutMs = READ_TIMEOUT_MS, env = null, net = fa
       pending = lines.pop();
       for (const line of lines) onLine(line);
     };
-    child.stdout.on('data', take(true));
-    child.stderr.on('data', take(false));
-    const timer = setTimeout(() => {
-      if (stopped !== 'maxbuffer') stopped = 'timeout';
-      child.kill();
-    }, timeoutMs);
+    child.stdout.setEncoding('utf8').on('data', take(true));
+    child.stderr.setEncoding('utf8').on('data', take(false));
+    const timer = setTimeout(() => child.stop('timeout'), timeoutMs);
+    let spawnError;
     child.on('error', (e) => {
-      clearTimeout(timer);
-      // ENOENT is also what a cwd that vanished looks like; only a missing git counts
-      settle({
-        missing: e.code === 'ENOENT' && (!cwd || existsSync(cwd)),
-        error: String(e.message || e).split(/\r?\n/)[0]
-      });
+      spawnError = e;
     });
-    child.on('close', (code, signal) => {
+    child.once('close', async (code) => {
+      closed = true;
       clearTimeout(timer);
+      await stopping;
+      if (spawnError && !stopped) {
+        return settle({
+          // ENOENT is also what a cwd that vanished looks like; only a missing git counts
+          missing: spawnError.code === 'ENOENT' && (!cwd || existsSync(cwd)),
+          error: String(spawnError.message || spawnError).split(/\r?\n/)[0]
+        });
+      }
       if (pending && onLine) onLine(pending);
       settle({
         code: typeof code === 'number' ? code : null,
@@ -611,15 +603,35 @@ export function hasConflictMarkers(text, sides = []) {
 
 /** Replace the files inside each big untracked folder with one row for the folder. */
 export function collapseUntracked(entries, folders, min = FOLDER_ROW_AT) {
-  const big = folders
-    .map((f) => (f.endsWith(sep) || f.endsWith('/') ? f : f + sep))
-    .map((prefix) => ({ prefix, count: entries.filter((e) => e.x === '?' && e.path.startsWith(prefix)).length }))
-    .filter((f) => f.count >= min);
-  if (!big.length) return entries;
+  if (!folders.length) return entries;
+  const byPrefix = new Map();
+  for (const f of folders) {
+    const prefix = f.endsWith(sep) || f.endsWith('/') ? f : f + sep;
+    if (!byPrefix.has(prefix)) byPrefix.set(prefix, { prefix, order: byPrefix.size, count: 0 });
+  }
+  // Count only prefixes at path boundaries. For overlapping folders the first
+  // qualifying one in the caller's list still wins, regardless of nesting depth.
+  let hasBig = false;
+  const matches = entries.map((e) => {
+    if (e.x !== '?') return [];
+    const parents = [];
+    for (let i = 0; i < e.path.length; i++) {
+      if (e.path[i] !== sep && e.path[i] !== '/') continue;
+      const folder = byPrefix.get(e.path.slice(0, i + 1));
+      if (!folder) continue;
+      if (++folder.count >= min) hasBig = true;
+      parents.push(folder);
+    }
+    return parents;
+  });
+  if (!hasBig) return entries;
   const out = [];
   const placed = new Set();
-  for (const e of entries) {
-    const folder = e.x === '?' ? big.find((f) => e.path.startsWith(f.prefix)) : undefined;
+  for (const [i, e] of entries.entries()) {
+    let folder;
+    for (const match of matches[i]) {
+      if (match.count >= min && (!folder || match.order < folder.order)) folder = match;
+    }
     if (!folder) {
       out.push(e);
       continue;
@@ -786,13 +798,6 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     return r;
   };
 
-  /** one git process read as it runs, with the same settings: a clone's --progress */
-  const gitStream = async (args, opts = {}) => {
-    const r = await spawnGit(args, { ...opts, env });
-    if (r.missing) gitMissing = true;
-    return r;
-  };
-
   // ---- confinement ----
 
   const confine = (p) => {
@@ -840,8 +845,13 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
   const openRepo = async (folder) => {
     if (gitMissing) return { reason: 'no-git' };
     const key = fold(folder);
+    const cutoff = Date.now() - REPO_RECHECK_MS;
+    for (const [cached, entry] of repoCache) {
+      if (entry.at > cutoff) break;
+      repoCache.delete(cached);
+    }
     const hit = repoCache.get(key);
-    if (hit && Date.now() - hit.at < REPO_RECHECK_MS) return hit.value;
+    if (hit) return hit.value;
     const r = await git(['rev-parse', '--is-inside-work-tree', '--git-dir', '--show-prefix'], { cwd: folder });
     if (r.missing) return { reason: 'no-git' };
     if (!r.ok) {
@@ -850,13 +860,13 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
       if (unsafe) return { reason: 'unsafe', unsafe };
       const value = { reason: 'not-a-repo' };
       // only the definite answer is reused; a permissions error or a corrupt repo may be transient
-      if (/not a git repository/i.test(textOf(r))) repoCache.set(key, { at: Date.now(), value });
+      if (/not a git repository/i.test(textOf(r))) rememberRepo(key, value);
       return value;
     }
     const [inside, gitDirLine = '', prefix = ''] = r.stdout.split('\n').map((line) => line.replace(/\r$/, ''));
     // inside .git itself, or a bare repository: there is no working tree to show
     const value = inside === 'true' && gitDirLine ? { repo: repoView(folder, prefix, resolve(folder, gitDirLine)) } : { reason: 'not-a-repo' };
-    repoCache.set(key, { at: Date.now(), value });
+    rememberRepo(key, value);
     return value;
   };
 
@@ -1390,7 +1400,9 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     const listed = await Promise.all(
       [[], ['--ignored']].map((opt) => git(['ls-files', '--others', ...opt, '--exclude-standard', '--full-name', '-z', '--', '.'], { cwd: folder }))
     );
-    const untracked = new Set(listed.flatMap((r) => (r.ok ? r.stdout.split('\0') : [])).filter(Boolean));
+    const failed = listed.find((r) => !r.ok);
+    if (failed) return gitFailure(failed);
+    const untracked = new Set(listed.flatMap((r) => r.stdout.split('\0')).filter(Boolean));
     const inTheWay = changed.changes.map((c) => c.path).filter((rel) => untracked.has(rel));
     if (inTheWay.length) {
       return {
@@ -1815,43 +1827,49 @@ export function createOrcaGit({ allowedRoots, env = null } = {}) {
     if (!isRemoteUrl(url) || !isFolderName(name)) {
       return { ok: false, failure: 'invalid', error: 'That is not the address of a repository, or that name cannot be a folder' };
     }
+    if (clone) return { ok: false, failure: 'busy', error: 'A clone is already running; stop it first' };
+    const current = { child: null, cancelled: false };
+    clone = current;
+    try {
+      return await cloneInto(current, url, parent, name, opts, onProgress);
+    } finally {
+      if (clone === current) clone = null;
+    }
+  }
+
+  async function cloneInto(current, url, parent, name, opts, onProgress) {
     // a parent outside every allowed root throws EACCES, as every other root argument does
     const folder = await confineDir(parent);
     if (!folder) return { ok: false, failure: 'invalid', error: 'Not a folder' };
     if (gitMissing) return noGit();
-    if (clone) return { ok: false, failure: 'busy', error: 'A clone is already running; stop it first' };
     const shallow = !!opts && typeof opts === 'object' && opts.shallow === true;
     const target = join(folder, name);
     if (await occupied(target)) return { ok: false, failure: 'exists', path: target };
+    if (current.cancelled) return { ok: false, failure: 'cancelled', path: target };
     const depth = shallow ? ['--depth', '1', '--shallow-submodules'] : [];
-    const current = { child: null, cancelled: false };
-    clone = current;
     // git redraws a line it finishes with the same percentage twice; one event per step is enough
     let lastStep = null;
-    let r;
-    try {
-      // `--` so the address can never be read as an option; isRemoteUrl already refuses one that could
-      r = await gitStream(['clone', '--progress', '--recurse-submodules', ...depth, '--', url.trim(), target], {
-        cwd: folder,
-        timeoutMs: CLONE_TIMEOUT_MS,
-        net: true,
-        onSpawn: (child) => {
-          current.child = child;
-        },
-        onLine: (line) => {
-          const p = parseCloneProgress(line);
-          if (!p || !onProgress) return;
-          const step = `${p.stage}:${p.percent}`;
-          if (step === lastStep) return;
-          lastStep = step;
-          onProgress(p);
-        }
-      });
-    } finally {
-      clone = null;
-    }
+    const r = await git(['clone', '--progress', '--recurse-submodules', ...depth, '--', url.trim(), target], {
+      cwd: folder,
+      timeoutMs: CLONE_TIMEOUT_MS,
+      net: true,
+      onSpawn: (child) => {
+        current.child = child;
+      },
+      onLine: (line) => {
+        const p = parseCloneProgress(line);
+        if (!p || !onProgress) return;
+        const step = `${p.stage}:${p.percent}`;
+        if (step === lastStep) return;
+        lastStep = step;
+        onProgress(p);
+      }
+    });
+    current.child = null;
     if (r.missing) return noGit();
-    const gone = () => rm(target, { recursive: true, force: true }).catch(() => {});
+    const gone = async () => {
+      if (clone === current) await rm(target, { recursive: true, force: true }).catch(() => {});
+    };
     // git removes the folder it made when it is stopped; a git that did not is helped, as the folder
     // was empty to begin with (checked above) and nothing of a stopped clone is worth keeping
     if (current.cancelled || r.cancelled) {

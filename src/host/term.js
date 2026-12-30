@@ -9,6 +9,55 @@ import { join } from 'node:path';
 import { buildToolEnv, extraDirsOf } from './programs.js';
 
 const EMIT_BUFFER_LIMIT = 200_000;
+const KILL_GRACE_MS = 1000;
+
+function stopTree(child) {
+  const pid = child.pid;
+  if (!pid) return; // spawn failed
+  const fallback = () => {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  };
+  if (process.platform === 'win32') {
+    const sysRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+    try {
+      const killer = spawn(join(sysRoot, 'System32', 'taskkill.exe'), ['/T', '/F', '/PID', String(pid)], {
+        stdio: 'ignore', windowsHide: true, timeout: 5000
+      });
+      killer.once('error', fallback);
+      killer.once('exit', (code) => {
+        if (code !== 0) fallback();
+      });
+    } catch {
+      fallback();
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch (error) {
+    if (error.code !== 'ESRCH') fallback();
+    return;
+  }
+  // shell 退出不代表进程组已空：仍有后代时保留强杀期限。
+  const timer = setTimeout(() => {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      /* group already gone */
+    }
+  }, KILL_GRACE_MS);
+  child.once('close', () => {
+    try {
+      process.kill(-pid, 0);
+    } catch (error) {
+      if (error.code === 'ESRCH') clearTimeout(timer);
+    }
+  });
+}
 
 /**
  * 解析一个可用的 shell。宿主进程的 PATH 不一定含 System32
@@ -71,6 +120,7 @@ export class Terminals {
 
   spawn({ id, cwd, cols, rows } = {}) {
     if (id == null) return { ok: false, error: 'Missing terminal id' };
+    this.kill({ id });
     const dir = cwd && existsSync(cwd) ? cwd : homedir();
     const session = {
       id,
@@ -101,14 +151,7 @@ export class Terminals {
 
     // Ctrl+C：结束当前正在跑的命令
     if (data.includes('\u0003')) {
-      if (s.child) {
-        try {
-          s.child.kill();
-        } catch {
-          /* already gone */
-        }
-        s.child = null;
-      }
+      this.interrupt({ id });
       s.buf = '';
       this.#write(id, '^C\r\n');
       return;
@@ -137,20 +180,34 @@ export class Terminals {
     const child = spawn(this.shell.exe, this.shell.argv(cmd), {
       cwd: s.cwd,
       env: this.#env(),
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true
     });
     s.child = child;
     const pump = (chunk) => this.#write(s.id, chunk.toString('utf8'));
-    child.stdout?.on('data', pump);
-    child.stderr?.on('data', pump);
-    child.on('error', (e) => {
-      this.#write(s.id, `\r\n[typwriter] 无法启动 shell: ${e?.message || e}\r\n`);
-      s.child = null;
-    });
-    child.on('close', () => {
-      if (s.child === child) s.child = null;
-      // 不发送 terminal:exit：会话是持久的，退出消息会让渲染端认为终端没了
-    });
+    const cleanup = () => {
+      child.stdout?.off('data', pump);
+      child.stderr?.off('data', pump);
+      if (s.child === child) {
+        s.child = null;
+        s.stop = null;
+      }
+    };
+    s.stop = () => {
+      cleanup();
+      stopTree(child);
+    };
+    const fail = (e) => {
+      if (s.child !== child) return;
+      s.stop();
+      this.#write(s.id, `\r\n[typwriter] shell 错误: ${e?.message || e}\r\n`);
+    };
+    child.stdout?.on('data', pump).on('error', fail);
+    child.stderr?.on('data', pump).on('error', fail);
+    child.on('error', fail);
+    // 不发送 terminal:exit：会话是持久的，退出消息会让渲染端认为终端没了
+    child.once('close', cleanup);
   }
 
   resize({ id, cols, rows } = {}) {
@@ -163,38 +220,18 @@ export class Terminals {
   interrupt({ id } = {}) {
     const s = id != null ? this.sessions.get(id) : null;
     if (!s?.child) return false;
-    try {
-      s.child.kill();
-    } catch {
-      /* ignore */
-    }
-    s.child = null;
+    s.stop();
     return true;
   }
 
   kill({ id } = {}) {
     const s = id != null ? this.sessions.get(id) : null;
     if (!s) return;
-    if (s.child) {
-      try {
-        s.child.kill();
-      } catch {
-        /* ignore */
-      }
-    }
+    s.stop?.();
     this.sessions.delete(id);
   }
 
   killAll() {
-    for (const s of this.sessions.values()) {
-      if (s.child) {
-        try {
-          s.child.kill();
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    this.sessions.clear();
+    for (const id of this.sessions.keys()) this.kill({ id });
   }
 }

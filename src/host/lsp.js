@@ -15,22 +15,103 @@
 // 2026-12-11 工具链目录动态化：找 tinymist 不再只看托管 binDir，而是每次 start() 时按
 // 「用户配置目录 → 托管 → 随包 → PATH」现解析（programs.js）。正在运行的进程不会被悄悄换掉
 // （渲染端还连着它）；目录变了走 invalidate() / restartIfRunning()，见这两个方法的注释。
-import { spawn as nodeSpawn } from 'node:child_process';
+import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { buildToolEnv, extraDirsOf, findTinymist } from './programs.js';
 
-const FRAME_HEADER = /Content-Length:\s*(\d+)/i;
+const MAX_HEADER_BYTES = 8 * 1024;
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING_FRAMES = 4096;
+const MAX_PENDING_BYTES = 16 * 1024 * 1024;
 /** 超过这个长度的客户端消息不再尝试解析（正常 LSP 消息远小于它） */
 const MAX_PARSE_BYTES = 1024 * 1024;
-/** 握手前最多排队的客户端消息数（超了就丢最旧的） */
+/** 握手前最多排队的客户端消息数 */
 const QUEUE_LIMIT = 400;
 /** 握手迟迟不来也不要永久卡住：超时后照常发出去，让服务端自己去报错 */
 const QUEUE_TIMEOUT_MS = 20_000;
 
+// Only look up positive, individual PIDs. Never interpret a corrupt ledger as a process group.
+function validPid(pid) {
+  return Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff;
+}
+
+// Record only the start time, never the command line. Missing ps, inaccessible processes,
+// wrappers and unsupported platforms all leave the process unverified.
+function inspectLsp(pid, verified) {
+  if (process.platform === 'win32') return;
+  try {
+    execFile('/bin/ps', ['-ww', '-p', String(pid), '-o', 'lstart=', '-o', 'args='],
+      { timeout: 1500, maxBuffer: 8192, env: { LC_ALL: 'C', TZ: 'UTC' } }, (err, stdout) => {
+        if (err) return;
+        const match = /^(\w{3}\s+\w{3}\s+\d{1,2}\s+\d\d:\d\d:\d\d\s+\d{4})\s+(?:.*\/)?tinymist\s+lsp$/.exec(stdout.trim());
+        if (match) verified(match[1]);
+      });
+  } catch {
+    // Some sandboxes deny spawning ps synchronously.
+  }
+}
+
+/** 每个子进程独享解析器。头只扫描一次，正文按块保留，收齐才合并。 */
+class FrameReader {
+  header = Buffer.allocUnsafe(MAX_HEADER_BYTES);
+  used = 0;
+  remaining = 0;
+  parts = [];
+  filled = 0;
+
+  *read(chunk) {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (!this.remaining) {
+        if (this.used === this.header.length) throw new Error('LSP header too large');
+        this.header[this.used++] = chunk[offset++];
+        if (this.used < 4 || this.header.readUInt32BE(this.used - 4) !== 0x0d0a0d0a) continue;
+        const lines = this.header.toString('latin1', 0, this.used - 4).split('\r\n');
+        this.used = 0;
+        for (const line of lines) {
+          const field = /^([\w-]+):[ \t]*([^\r\n]*)$/.exec(line);
+          if (!field) throw new Error('Malformed LSP header');
+          if (field[1].toLowerCase() !== 'content-length') continue;
+          const value = field[2].trim();
+          if (this.remaining || !/^\d+$/.test(value) || !Number(value) || Number(value) > MAX_FRAME_BYTES) {
+            throw new Error('Invalid LSP Content-Length');
+          }
+          this.remaining = Number(value);
+        }
+        if (!this.remaining) throw new Error('Missing LSP Content-Length');
+        continue;
+      }
+      // 即使每次只到一个字节，也只保留有限个块。整帧在本块内时直接解码。
+      if (!this.parts.length && chunk.length - offset >= this.remaining) {
+        const end = offset + this.remaining;
+        this.remaining = 0;
+        yield chunk.toString('utf8', offset, end);
+        offset = end;
+        continue;
+      }
+      if (!this.filled) this.parts.push(Buffer.allocUnsafe(Math.min(this.remaining, 64 * 1024)));
+      const part = this.parts.at(-1);
+      const count = Math.min(part.length - this.filled, chunk.length - offset);
+      chunk.copy(part, this.filled, offset, offset + count);
+      this.filled += count;
+      if (this.filled === part.length) this.filled = 0;
+      offset += count;
+      this.remaining -= count;
+      if (this.remaining) continue;
+      const body = this.parts.length === 1 ? this.parts[0] : Buffer.concat(this.parts);
+      this.parts = [];
+      yield body.toString('utf8');
+    }
+  }
+}
+
 export class LspHost {
   /** 起进程的实现（构造时可替换） */
   #spawn;
+  #outbox = [];
+  #pendingBytes = 0;
+  #blockedBytes = 0;
 
   /**
    * @param binDir 自带 tinymist 的目录
@@ -56,22 +137,10 @@ export class LspHost {
     this.#reapOrphans();
     this.child = null;
     this.root = null;
-    this.buf = Buffer.alloc(0);
     this.stderrTail = '';
-    /** 握手状态：initReqId 是客户端第一次 initialize 的请求 id；
-     *  initialized/initResult 是服务端应答过的事实与原文，供进程复用时重放（见 send/#feed） */
-    this.initialized = false;
-    this.initReqId = null;
-    this.initResult = null;
-    /** 客户端是否已经发过 initialized 通知；服务端在收到 initialized 之前会拒绝所有请求 */
-    this.clientInitializedSent = false;
-    /** 我们是否替客户端补发过 initialized（之后客户端真发的那条要吞掉，避免重复） */
-    this.synthInitialized = false;
     /** 所有还活着的子进程：stop/teardown 时全部收掉，避免遗留占用内存的 tinymist */
     this.children = new Set();
-    /** 握手完成前暂存的客户端消息 */
-    this.queue = [];
-    this.queueTimer = null;
+    this.#resetProtocol();
     /** 每次 start 递增：旧进程的异步事件靠它识别 */
     this.gen = 0;
   }
@@ -94,7 +163,7 @@ export class LspHost {
       // owner 用来避免多实例（desktop + dsh web + dev-server 共用 ~/.dsh）互相误杀。
       return arr
         .map((x) => (Number.isFinite(x) ? { pid: x, owner: null } : x))
-        .filter((x) => x && Number.isFinite(x.pid));
+        .filter((x) => validPid(x?.pid));
     } catch {
       return [];
     }
@@ -106,10 +175,10 @@ export class LspHost {
       const seen = new Set();
       const out = [];
       for (const e of entries) {
-        const pid = typeof e === 'number' ? e : e?.pid;
-        if (!Number.isFinite(pid) || seen.has(pid)) continue;
+        const pid = e.pid;
+        if (!validPid(pid) || seen.has(pid)) continue;
         seen.add(pid);
-        out.push(typeof e === 'number' ? { pid, owner: null } : { pid, owner: e.owner ?? null });
+        out.push({ pid, owner: e.owner ?? null, started: e.started });
       }
       writeFileSync(this.pidFile, JSON.stringify(out));
     } catch {
@@ -121,8 +190,8 @@ export class LspHost {
     try {
       process.kill(pid, 0);
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      return err?.code !== 'ESRCH';
     }
   }
 
@@ -132,40 +201,45 @@ export class LspHost {
   #reapOrphans() {
     const keep = [];
     for (const entry of this.#pidFileRead()) {
-      if (entry.pid === process.pid) continue;
-      if (entry.owner !== null && entry.owner !== undefined && this.#alive(entry.owner)) {
+      if (entry.pid === process.pid || !validPid(entry.owner)) continue;
+      if (this.#alive(entry.owner)) {
         keep.push(entry); // 另一个活着的实例的进程：保留账本条目，不动进程
         continue;
       }
-      if (entry.owner === null || entry.owner === undefined) {
-        // 旧格式无法判断归属：保守起见不杀，只丢弃过期条目
-        continue;
-      }
-      try {
-        process.kill(entry.pid, 9);
-        this.#log(`[lsp] reaped orphan pid=${entry.pid} owner=${entry.owner}`);
-      } catch {
-        /* 已经不在了：正好 */
-      }
+      if (!entry.started) continue;
+      inspectLsp(entry.pid, (started) => {
+        if (started !== entry.started || this.#alive(entry.owner)) return;
+        try {
+          process.kill(entry.pid, 'SIGKILL');
+          this.#log(`[lsp] reaped orphan pid=${entry.pid} owner=${entry.owner}`);
+        } catch {
+          /* 已退出或没有权限 */
+        }
+      });
     }
     this.#pidFileWrite(keep);
   }
 
-  #recordPid(pid) {
-    if (!this.pidFile) return;
-    try {
-      const entries = this.#pidFileRead();
-      entries.push({ pid, owner: process.pid });
-      this.#pidFileWrite(entries);
-    } catch {
-      /* ignore */
-    }
+  #recordPid(child) {
+    const { pid } = child;
+    if (!this.pidFile || !validPid(pid)) return;
+    const entries = this.#pidFileRead().filter((x) => x.pid !== pid);
+    this.#pidFileWrite([...entries, { pid, owner: process.pid }]);
+    inspectLsp(pid, (started) => {
+      if (!this.children.has(child)) return;
+      const current = this.#pidFileRead();
+      const entry = current.find((x) => x.pid === pid && x.owner === process.pid);
+      if (entry) {
+        entry.started = started;
+        this.#pidFileWrite(current);
+      }
+    });
   }
 
   #forgetPid(pid) {
     if (!this.pidFile) return;
     try {
-      this.#pidFileWrite(this.#pidFileRead().filter((x) => x.pid !== pid));
+      this.#pidFileWrite(this.#pidFileRead().filter((x) => x.pid !== pid || x.owner !== process.pid));
     } catch {
       /* ignore */
     }
@@ -255,33 +329,39 @@ export class LspHost {
     this.gen += 1;
     const gen = this.gen;
     this.children.add(child);
-    this.#recordPid(child.pid);
-    this.initialized = false;
-    this.initReqId = null;
-    this.initResult = null;
-    this.clientInitializedSent = false;
-    this.synthInitialized = false;
-    this.buf = Buffer.alloc(0);
+    this.#recordPid(child);
     this.stderrTail = '';
-    this.#clearQueue();
     this.#log(`[lsp] start gen=${gen} pid=${child.pid} root=${root}`);
 
-    child.stdout.on('data', (chunk) => this.#feed(chunk));
+    const reader = new FrameReader();
+    const fail = (error) => this.#fail(child, error);
+    child.on('error', fail);
+    for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', fail);
+    child.stdin.on('drain', () => {
+      if (this.child !== child || !this.#blockedBytes) return;
+      this.#pendingBytes -= this.#blockedBytes;
+      this.#blockedBytes = 0;
+      this.#pump(child);
+    });
+    child.stdout.on('data', (chunk) => {
+      if (this.child !== child) return;
+      try {
+        for (const body of reader.read(chunk)) {
+          this.#message(child, body);
+          if (this.child !== child) return;
+        }
+      } catch (error) {
+        fail(error);
+      }
+    });
     // tinymist 把日志写 stderr；留着最后一小段，进程异常退出时能说明原因
     child.stderr.on('data', (chunk) => {
+      if (this.child !== child) return;
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-4000);
-    });
-    child.on('error', (e) => {
-      this.#log(`[lsp] error gen=${gen} pid=${child.pid}: ${e?.message || e}`);
-      if (this.child !== child) return; // 已被新进程替换：不要动新进程的状态
-      this.#clearQueue();
-      this.emit('typst:lsp:message', null); // 保持通道形状
-      this.emit('typst:lsp:exit', null);
-      this.child = null;
     });
     child.on('close', (code) => {
       this.children.delete(child);
-      this.#forgetPid(child.pid);
+      if (this.child === child || this.child?.pid !== child.pid) this.#forgetPid(child.pid);
       // 只有"当前"进程退出才通知渲染端；被替换掉的旧进程退出发出的 exit
       // 会让渲染端误以为服务挂了，触发会话重建→再 start 的循环
       if (this.child !== child) {
@@ -290,77 +370,78 @@ export class LspHost {
       }
       this.#log(`[lsp] exit gen=${gen} pid=${child.pid} code=${code}${this.stderrTail ? ` stderr=${this.stderrTail.slice(-300)}` : ''}`);
       this.child = null;
-      this.#clearQueue();
+      this.#resetProtocol();
       this.emit('typst:lsp:exit', code);
     });
     return { ok: true, command: exe };
   }
 
-  /** Content-Length 分帧解析 */
-  #feed(chunk) {
-    this.buf = Buffer.concat([this.buf, chunk]);
-    for (;;) {
-      const sep = this.buf.indexOf('\r\n\r\n');
-      if (sep < 0) return;
-      const header = this.buf.subarray(0, sep).toString('ascii');
-      const m = FRAME_HEADER.exec(header);
-      if (!m) {
-        // 头部无法识别：丢掉这帧头，避免死循环
-        this.buf = this.buf.subarray(sep + 4);
-        continue;
-      }
-      const len = Number(m[1]);
-      const start = sep + 4;
-      if (this.buf.length < start + len) return; // 等下一块
-      const body = this.buf.subarray(start, start + len).toString('utf8');
-      this.buf = this.buf.subarray(start + len);
-      // 第一次握手的服务端响应留底：进程复用给下一个客户端时重放（见 send）
-      if (!this.initialized && this.initReqId !== null && body.length < 65536) {
-        try {
-          const res = JSON.parse(body);
-          if (res.id === this.initReqId && res.result?.capabilities) {
-            this.initialized = true;
-            this.initResult = res.result;
-            // 服务端在收到 initialized 通知前会拒绝所有请求（-32002 not initialized yet）。
-            // 客户端收到回包后才会发 initialized，而排队的请求此刻就要放行——所以由宿主
-            // 先补发一条 initialized；客户端稍后真发的那条会被 send() 吞掉。
-            if (!this.clientInitializedSent) {
-              this.synthInitialized = true;
-              this.#write(this.child, JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }));
-            }
-            this.#log(`[lsp] initialized gen=${this.gen} pid=${this.child?.pid ?? '?'} queued=${this.queue.length}`);
-          }
-        } catch {
-          /* 非 JSON 帧：照常转发 */
+  #fail(child, error) {
+    if (this.child !== child) return;
+    this.#log(`[lsp] error gen=${this.gen} pid=${child.pid}: ${error?.message || error}`);
+    this.stop();
+    this.emit('typst:lsp:exit', null);
+  }
+
+  #message(child, body) {
+    // initialize 应答同样受 MAX_FRAME_BYTES 限制；大 capabilities 也要能完成握手和重放。
+    if (!this.initialized && this.initReqId !== null) {
+      const res = JSON.parse(body);
+      if (res.id === this.initReqId && res.result?.capabilities) {
+        this.initialized = true;
+        this.initResult = res.result;
+        // 先补发 initialized，再放行积压请求。客户端随后发来的那一条由 send() 吞掉。
+        if (!this.clientInitializedSent) {
+          this.synthInitialized = true;
+          this.#write(child, JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }));
+          if (this.child !== child) return;
         }
+        this.#log(`[lsp] initialized gen=${this.gen} pid=${child.pid} queued=${this.queue.length}`);
       }
-      if (body.includes('"window/showDocument"')) {
-        this.#log(`[lsp] <- showDocument ${body.slice(0, 260)}`);
-      }
-      this.emit('typst:lsp:message', body);
-      if (this.initialized && this.queue.length) this.#flushQueue();
     }
+    if (body.includes('"window/showDocument"')) {
+      this.#log(`[lsp] <- showDocument ${body.slice(0, 260)}`);
+    }
+    this.emit('typst:lsp:message', body);
+    if (this.child === child && this.initialized && this.queue.length) this.#flushQueue();
   }
 
-  #frame(json) {
-    const body = Buffer.from(json, 'utf8');
-    const head = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'ascii');
-    return Buffer.concat([head, body]);
+  // 握手队列、待写队列和已被 write(false) 接收的帧共用一个字节预算。
+  #write(child, json, waitForInit = false) {
+    const length = Buffer.byteLength(json);
+    const header = `Content-Length: ${length}\r\n\r\n`;
+    if (this.#pendingBytes + header.length + length > MAX_PENDING_BYTES ||
+        (waitForInit && this.queue.length >= QUEUE_LIMIT) || this.#outbox.length >= MAX_PENDING_FRAMES) {
+      this.#fail(child, new Error('LSP stdin queue overflow'));
+      return;
+    }
+    const frame = Buffer.from(header + json);
+    this.#pendingBytes += frame.length;
+    if (waitForInit) {
+      this.#queueFrame(frame);
+      return;
+    }
+    this.#outbox.push(frame);
+    this.#pump(child);
   }
 
-  #write(child, json) {
-    if (!child) return;
+  #pump(child) {
     try {
-      child.stdin.write(this.#frame(json));
-    } catch {
-      /* stdin 已关 */
+      while (this.child === child && !this.#blockedBytes && this.#outbox.length) {
+        const frame = this.#outbox.shift();
+        const accepted = child.stdin.write(frame);
+        if (this.child !== child) return;
+        if (accepted === false) this.#blockedBytes = frame.length;
+        else this.#pendingBytes -= frame.length;
+      }
+    } catch (error) {
+      this.#fail(child, error);
     }
   }
 
   /** 握手完成前暂存；有上限，超时后强制放行 */
-  #queueFrame(json) {
-    this.queue.push(json);
-    while (this.queue.length > QUEUE_LIMIT) this.queue.shift();
+  #queueFrame(frame) {
+    this.queue.push(frame);
     if (!this.queueTimer) {
       this.queueTimer = setTimeout(() => {
         this.queueTimer = null;
@@ -382,16 +463,24 @@ export class LspHost {
     this.queue = [];
     const child = this.child;
     if (!child) return;
-    for (const json of pending) this.#write(child, json);
+    this.#outbox.push(...pending);
+    this.#pump(child);
     if (pending.length) this.#log(`[lsp] flushed ${pending.length} queued frame(s) gen=${this.gen}`);
   }
 
-  #clearQueue() {
+  #resetProtocol() {
+    // initialize 应答只在同一个进程内可重放，退出时释放可能很大的 capabilities。
+    this.initialized = false;
+    this.initReqId = null;
+    this.initResult = null;
+    this.clientInitializedSent = false;
+    this.synthInitialized = false;
+    this.#outbox = [];
+    this.#blockedBytes = 0;
+    this.#pendingBytes = 0;
     this.queue = [];
-    if (this.queueTimer) {
-      clearTimeout(this.queueTimer);
-      this.queueTimer = null;
-    }
+    clearTimeout(this.queueTimer);
+    this.queueTimer = null;
   }
 
   /** 渲染端发来的裸 JSON 字符串 */
@@ -429,7 +518,7 @@ export class LspHost {
         return;
       }
       if (!this.initialized) {
-        this.#queueFrame(json);
+        this.#write(this.child, json, true);
         return;
       }
       this.clientInitializedSent = true;
@@ -438,7 +527,7 @@ export class LspHost {
     }
     // 还没握手：先排队，等 initialize 应答（预览的 executeCommand 提前到达时就是这里兜住的）
     if (!this.initialized) {
-      this.#queueFrame(json);
+      this.#write(this.child, json, true);
       return;
     }
     this.#write(this.child, json);
@@ -448,7 +537,7 @@ export class LspHost {
     const kids = [...this.children];
     this.children.clear();
     this.child = null;
-    this.#clearQueue();
+    this.#resetProtocol();
     for (const child of kids) {
       try {
         child.stdin.end();
