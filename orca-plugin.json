@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "typwriter",
   "name": "Typwriter",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "description": "Agent-friendly Typst paper-writing workbench for Orca — Markdown-level visual & source editing, live tinymist preview, native Orca Agent co-authoring, 7 built-in MCP tools, and zero-OMML Word (MathType) export.",
   "author": {
     "name": "Fisfzy",
@@ -119,7 +119,9 @@
         "scopeName": "source.typst",
         "path": "assets/typst.tmLanguage.json",
         "configuration": "assets/typst.language-config.json",
-        "extensions": [".typ"]
+        "extensions": [
+          ".typ"
+        ]
       }
     ],
     "newFiles": [
@@ -134,14 +136,24 @@
       {
         "name": "typwriter",
         "command": "node",
-        "args": ["src/mcp/server.mjs"]
+        "args": [
+          "src/mcp/server.mjs"
+        ]
       }
     ]
   },
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "storage:own" },
-    { "kind": "settings:own" },
-    { "kind": "notifications:show" }
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
   ]
 }
