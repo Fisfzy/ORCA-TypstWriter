@@ -20,12 +20,14 @@ import type {
 import { assertInsideRoots } from './host/fsops.js';
 import { OrcaTypwriterHostServer } from './orca/host-server.js';
 import { runOrcaJson } from './orca/orca-cli.js';
+import { standaloneMcpConfig } from './orca/orca-env.js';
 import { openOrcaDiff } from './orca/orca-git.js';
 import { closeOrcaTabs, openInOrcaTab } from './orca/open-tab.js';
 import { normalizeOrcaLocale, workerStrings } from './orca/locale.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(HERE, '..');
+const MCP_CONFIG = standaloneMcpConfig(PLUGIN_ROOT);
 const DEFAULT_PORT = 24780;
 
 /** Orca's worker IPC requires strict JSON (no `undefined` properties). */
@@ -190,6 +192,7 @@ async function buildStatus(host: OrcaTypwriterHostServer): Promise<TypwriterStat
     compiling: activeCompiles > 0,
     lastCompile,
     toolchain,
+    mcpConfig: MCP_CONFIG,
     orcaWorkspaces: cachedOrcaWorkspaces,
     activeAgent,
     installedAgents,

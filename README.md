@@ -13,7 +13,7 @@
 - **Native Orca Agent Co-Authoring**:
   - Works directly with your installed Orca agents (`Claude`, `Codex`, `Antigravity`, `ZCode`) for region-targeted paper edits (`[AG-EDIT]`), literature checks, and LaTeX/Typst refactoring.
   - **Selection edits in a throwaway agent**: each preview box-select or visual selection you hand to the AI starts its own short-lived Orca terminal agent in the paper folder's workspace, with the model you pick under **Preferences › AI › Selection edits** (or the panel's current one). When it finishes you **Keep** or **Revert** the change, and the agent is closed for good — its terminal and process end, so nothing piles up in Orca and your ongoing chat is untouched.
-  - Exposes **7 built-in MCP tools** (`typwriter_status`, `typwriter_open_project`, `typwriter_compile`, `typwriter_export`, `typwriter_outline`, `typwriter_word_doctor`, `typwriter_word_guide`) via `contributes.mcpServers` — no global directory modifications required.
+  - Includes an **optional standalone MCP server** with `typwriter_status`, `typwriter_open_project`, `typwriter_compile`, `typwriter_export`, `typwriter_outline`, `typwriter_word_doctor`, `typwriter_word_audit_tex`, and `typwriter_word_guide`.
 - **Zero-OMML Word (`.docx`) Export with Native MathType**: Bundles [L2Word](https://github.com/Fisfzy/dsh-typwriter) (MIT) to convert `.typ` / `.tex` papers into journal-ready Microsoft Word documents with double-click-editable `Equation.DSMT4` MathType objects.
 - **Native Orca Sidebar & Multi-Language UI**:
   - One-click **Open Workbench** (`Mod+Shift+Y` or Status Bar `Typwriter`), one-click **Orca Workspaces / Worktrees** binding, **Compile Paper**, **Document Outline** (headings, labels, citations, figures), and **Toolchain Manager**.
@@ -46,6 +46,12 @@ Typwriter resolves them automatically in this order:
 2. Managed directory `~/.orca-typwriter/bin` — click **Install Tinymist & Typst** in the Toolchain tab to download official GitHub releases with **mandatory pinned SHA-256 verification** before extraction
 3. System `PATH`
 
+### Optional MCP setup
+
+Enabling Typwriter leaves Orca’s MCP configuration unchanged. To use the tools, open **Typwriter → Toolchain → MCP setup (optional)**. In **Orca Settings → MCP servers**, add a command server named `typwriter`. Copy the displayed absolute Node.js path into the command field and the full `src/mcp/server.mjs` path as a single argument, even if it contains spaces. The panel also provides selectable JSON with both paths.
+
+These paths work from any workspace. If you move the plugin or change your Node.js installation, refresh the paths in Settings using the panel.
+
 ---
 
 ## Security & Permissions Transparency
@@ -55,7 +61,7 @@ Typwriter runs as a `trusted-worker` plugin to host `tinymist`, `typst`, and the
 - **Authenticated Loopback Server**: Every worker session generates a fresh 256-bit cryptographically random bearer token (`X-Typwriter-Token` / `Authorization: Bearer` / `HttpOnly; SameSite=Strict` cookie). All API endpoints enforce strict `Host: 127.0.0.1:<port>`, same-origin `Origin`, and `Content-Type: application/json` checks.
 - **Workspace Boundary Confinement**: All `fs:*` file reads, writes, renames, and deletes are confined to the active/claimed paper workspace root(s) via `realpath` boundary verification.
 - **Verified Binary Downloads**: Official `tinymist v0.15.12` and `typst v0.15.1` release archives are verified against pinned SHA-256 digests prior to extraction or execution; mismatched archives are deleted immediately.
-- **Opt-in Global Skill**: Word export workflows are available directly through the plugin's built-in `typwriter` MCP server without modifying external directories. Optionally, you may install or remove the standalone agent skill at `~/.agents/skills/l2word-typst` from the **Toolchain** tab.
+- **Opt-in Global Skill**: The optional `typwriter` MCP server provides the Word export checks and guide independently of the global skill. You can install or remove the standalone agent skill at `~/.agents/skills/l2word-typst` from the **Toolchain** tab.
 
 ---
 

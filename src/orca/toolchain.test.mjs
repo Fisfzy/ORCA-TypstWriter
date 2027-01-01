@@ -1,11 +1,11 @@
 // Toolchain unification, the tinymist installer, the Word doctor and Typst package resolution.
 // Every path here is a temp directory: nothing touches ~/.orca-typwriter, the network, or a real install.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -25,6 +25,7 @@ import { Terminals } from '../host/term.js';
 import { TypstProjectCompiler } from '../host/typst-compile.js';
 import { doctor, evaluateDoctorReport, pythonCandidates } from '../host/wordexport.js';
 import { OrcaTypwriterHostServer } from './host-server.js';
+import { standaloneMcpConfig } from './orca-env.js';
 import { createOrcaDispatch } from './orca-rpc.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -797,53 +798,52 @@ test('createDispatch reports the tool dirs that are configured and survives a ho
 
 // ---------------------------------------------------------------- MCP server
 
-test('the MCP server reports the version from package.json', { timeout: 60_000 }, async (t) => {
-  const { version } = JSON.parse(await readFile(join(PLUGIN_ROOT, 'package.json'), 'utf8'));
-  // Its own state dir: the server must never be started against the real ~/.orca-typwriter from a test.
-  const stateDir = await tempDirectory(t, 'typwriter-mcp-');
-  const child = spawn(process.execPath, [join(PLUGIN_ROOT, 'src', 'mcp', 'server.mjs')], {
-    env: { ...process.env, TYPWRITER_STATE_DIR: stateDir, TYPWRITER_PLUGIN_ROOT: PLUGIN_ROOT },
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true
-  });
-  t.after(() => child.kill());
-  let stderr = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk) => (stderr += chunk));
+test('enabling Typwriter never registers an MCP server across Orca workspaces', async () => {
+  const manifest = JSON.parse(await readFile(join(PLUGIN_ROOT, 'orca-plugin.json'), 'utf8'));
+  assert.equal(Object.hasOwn(manifest.contributes, 'mcpServers'), false);
+});
 
-  const firstLine = new Promise((resolveLine, reject) => {
-    let buffer = '';
-    const timer = setTimeout(() => reject(new Error(`the MCP server did not answer: ${stderr || buffer}`)), 30_000);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
-      buffer += chunk;
-      const end = buffer.indexOf('\n');
-      if (end >= 0) {
-        clearTimeout(timer);
-        resolveLine(buffer.slice(0, end));
-      }
-    });
-    child.once('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`the MCP server exited early (${code}): ${stderr}`));
-    });
-  });
-  child.stdin.end(
-    `${JSON.stringify({
-      jsonrpc: '2.0',
+test('manual MCP setup prefers Node and resolves a standalone binary when hosted in Electron', async (t) => {
+  const bin = await tempDirectory(t, 'typwriter node bin ');
+  const node = await writeProgram(bin, `node${EXE}`);
+  const execPath = join(bin, `Orca${EXE}`);
+  assert.equal(standaloneMcpConfig(PLUGIN_ROOT, { execPath: node, path: '' }).command, node);
+  assert.equal(standaloneMcpConfig(PLUGIN_ROOT, { execPath, path: bin }).command, node);
+  assert.equal(standaloneMcpConfig(PLUGIN_ROOT, { execPath, path: '.' }), null);
+});
+
+test('manual MCP config initializes and lists tools from an unrelated cwd, then exits on EOF', async (t) => {
+  const { version } = JSON.parse(await readFile(join(PLUGIN_ROOT, 'package.json'), 'utf8'));
+  const cwd = await tempDirectory(t, 'unrelated workspace ');
+  const stateDir = await tempDirectory(t, 'typwriter-mcp-');
+  const { command, args } = standaloneMcpConfig(PLUGIN_ROOT);
+  assert.ok(isAbsolute(command));
+  assert.deepEqual(args, [join(PLUGIN_ROOT, 'src', 'mcp', 'server.mjs')]);
+  const messages = [
+    {
       id: 1,
       method: 'initialize',
       params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'typwriter-test', version: '0' } }
-    })}\n`
-  );
-
-  const reply = JSON.parse(await firstLine);
-  assert.deepEqual(reply.result.serverInfo, { name: 'typwriter', version });
-  assert.deepEqual(await readdir(stateDir), [], 'a plain initialize writes no state');
+    },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/list' }
+  ];
+  const child = spawnSync(command, args, {
+    cwd,
+    env: { ...process.env, TYPWRITER_STATE_DIR: stateDir, TYPWRITER_PLUGIN_ROOT: undefined },
+    input: messages.map((message) => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n').join(''),
+    encoding: 'utf8',
+    timeout: 15_000,
+    windowsHide: true
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const replies = child.stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(replies.map((reply) => reply.id), [1, 2]);
+  assert.deepEqual(replies[0].result.serverInfo, { name: 'typwriter', version });
+  assert.ok(replies[1].result.tools.some((tool) => tool.name === 'typwriter_status'));
+  assert.deepEqual(await readdir(stateDir), [], 'startup and discovery write no state');
+  assert.deepEqual(await readdir(cwd), []);
 });
 
 test('createOrcaDispatch invalidates probe caches on settings:set even when firstDir is unchanged', async (t) => {

@@ -9,9 +9,11 @@ import {
   Callout,
   Card,
   Code,
+  Collapsible,
   EmptyState,
   env,
   Heading,
+  Input,
   KeyValue,
   List,
   ListItem,
@@ -29,6 +31,7 @@ import {
   Tab,
   Tabs,
   Text,
+  Textarea,
   type KeyValueItem,
   type PanelContext
 } from 'orca';
@@ -845,6 +848,7 @@ function ToolchainTab(
   busy: string | null
 ) {
   const { tinymist, typst, l2wordBundled } = status.toolchain;
+  const { mcpConfig } = status;
   const install = read(installAtom);
   const skillInstalled = Boolean(status.wordSkillInstalled);
   return (
@@ -917,6 +921,25 @@ function ToolchainTab(
           ) : null}
         </Stack>
       </Card>
+
+      {mcpConfig !== undefined ? (
+        <Collapsible title={tr('mcpTitle')}>
+          {mcpConfig ? (
+            <Stack gap="sm">
+              <Text size="xs" muted>{tr('mcpSetup')}</Text>
+              <Input label={tr('mcpCommand')} value={mcpConfig.command} />
+              <Input label={tr('mcpArgument')} value={mcpConfig.args[0]} />
+              <Textarea
+                label={tr('mcpCopyJson')}
+                rows={6}
+                value={JSON.stringify({ mcpServers: { typwriter: mcpConfig } }, null, 2)}
+              />
+            </Stack>
+          ) : (
+            <Text size="xs">{tr('mcpNodeMissing')}</Text>
+          )}
+        </Collapsible>
+      ) : null}
     </Stack>
   );
 }

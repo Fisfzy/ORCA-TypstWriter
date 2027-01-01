@@ -1,8 +1,9 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { mock } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { OrcaTypwriterHostServer } from './orca/host-server.js';
 import * as main from './worker';
 
@@ -163,11 +164,14 @@ test('installer progress reaches the sidebar and Cancel stops the same installer
 test('starts loopback server, reports status, and shuts down cleanly', async () => {
   const worker = await mountWorker(main, { host: mockOrca() });
   try {
-    const status = (await worker.request('typwriter.status')) as Brief & { toolchain: { l2wordBundled: boolean } };
+    const status = await worker.request('typwriter.status');
     assert.equal(status.running, true);
     assert.ok(status.port > 0);
     assert.ok(status.workbenchUrl?.startsWith('http://127.0.0.1:'));
     assert.equal(status.toolchain.l2wordBundled, true);
+    assert.ok(status.mcpConfig);
+    assert.ok(isAbsolute(status.mcpConfig.command));
+    assert.deepEqual(status.mcpConfig.args, [fileURLToPath(new URL('./mcp/server.mjs', import.meta.url))]);
 
     // Verify the loopback server actually serves /health (without leaking token/internals)
     const res = await fetch(`http://127.0.0.1:${status.port}/health`);

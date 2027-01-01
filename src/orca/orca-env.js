@@ -4,8 +4,9 @@
 import { existsSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { runOrcaJson } from './orca-cli.js';
+import { findOnPath } from '../host/programs.js';
 import * as wordexport from '../host/wordexport.js';
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---/;
@@ -88,6 +89,22 @@ export async function listPlugins({ cli = { runOrcaJson } } = {}) {
       enabled: p.status !== 'disabled'
     }))
     .sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.name.localeCompare(b.name));
+}
+
+/**
+ * Orca may run the worker in Electron. Only offer a standalone Node command independent of cwd.
+ * @returns {{ command: string, args: [string] } | null}
+ */
+export function standaloneMcpConfig(
+  pluginRoot,
+  { execPath = process.execPath, path = process.env.PATH || process.env.Path || '' } = {}
+) {
+  let command = execPath;
+  if (!isAbsolute(execPath) || !/^node(?:js)?(?:\.exe)?$/i.test(basename(execPath))) {
+    const searchPath = path.split(delimiter).filter(isAbsolute).join(delimiter);
+    command = findOnPath(process.platform === 'win32' ? 'node.exe' : 'node', searchPath);
+  }
+  return command ? { command, args: [resolve(pluginRoot, 'src', 'mcp', 'server.mjs')] } : null;
 }
 
 /**

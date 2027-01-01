@@ -3,7 +3,7 @@
   "id": "typwriter",
   "name": "Typwriter",
   "version": "1.10.2",
-  "description": "Agent-friendly Typst paper-writing workbench for Orca — Markdown-level visual & source editing, live tinymist preview, native Orca Agent co-authoring, 7 built-in MCP tools, and zero-OMML Word (MathType) export.",
+  "description": "Agent-friendly Typst paper-writing workbench for Orca — Markdown-level visual & source editing, live tinymist preview, native Orca Agent co-authoring, optional MCP tools, and zero-OMML Word (MathType) export.",
   "author": {
     "name": "Fisfzy",
     "url": "https://github.com/Fisfzy"
@@ -130,15 +130,6 @@
         "title": "New .typ File",
         "extension": ".typ",
         "template": "assets/paper-template.typ"
-      }
-    ],
-    "mcpServers": [
-      {
-        "name": "typwriter",
-        "command": "node",
-        "args": [
-          "src/mcp/server.mjs"
-        ]
       }
     ]
   },

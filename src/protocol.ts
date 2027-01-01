@@ -45,6 +45,8 @@ export type TypwriterStatus = {
     typst: ToolchainItem
     l2wordBundled: boolean
   }
+  /** Manual stdio setup only. Null when the worker cannot locate Node.js. */
+  mcpConfig?: { command: string; args: [string] } | null
   /** Optional: a worker that predates them simply never sends them. */
   orcaWorkspaces?: OrcaWorkspaceInfo[]
   activeAgent?: ActiveAgentInfo

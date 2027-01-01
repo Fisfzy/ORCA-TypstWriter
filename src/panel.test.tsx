@@ -259,6 +259,53 @@ test('available tools show their own localized sources beside the versions witho
   }
 });
 
+test('Toolchain offers selectable MCP paths and copyable JSON in all five locales', async () => {
+  const mcpConfig: TypwriterStatus['mcpConfig'] = {
+    command: 'C:\\Program Files\\nodejs\\node.exe',
+    args: ['C:\\Orca plugins\\Typwriter\\src\\mcp\\server.mjs']
+  };
+  for (const [locale, title, copyLabel] of [
+    ['en-US', 'MCP setup (optional)', 'Select all and copy JSON'],
+    ['zh-CN', 'MCP 手动配置（可选）', '全选并复制 JSON'],
+    ['zh-TW', 'MCP 手動設定（選用）', '全選並複製 JSON'],
+    ['de', 'MCP einrichten (optional)', 'JSON markieren und kopieren'],
+    ['pt-BR', 'Configurar MCP (opcional)', 'Selecionar e copiar o JSON']
+  ]) {
+    const host = mockHost({ requests: { 'typwriter.status': { ...sampleStatus, mcpConfig } } });
+    panel = await mount(panelModule, { host, locale });
+    await panel.select({ type: 'Tabs' }, 'toolchain');
+    const setup = panel.find({ type: 'Collapsible' });
+    assert.ok(setup);
+    assert.equal(setup.props.title, title);
+    assert.equal(panel.find({ type: 'Textarea' }), null);
+    await panel.toggle(setup);
+    assert.ok(panel.find({ type: 'Text', text: /Orca.*MCP|MCP.*Orca/ }));
+    const fields = panel.findAll({ type: 'Input' });
+    assert.deepEqual(fields.map((field) => field.props.value), [mcpConfig.command, ...mcpConfig.args]);
+    const snippet = panel.find({ type: 'Textarea', label: copyLabel });
+    assert.ok(snippet);
+    assert.deepEqual(JSON.parse(String(snippet.props.value)), { mcpServers: { typwriter: mcpConfig } });
+    assert.ok([...fields, snippet].every((field) => !field.disabled && !field.props.onChange));
+    assert.deepEqual(panel.errors, []);
+    assert.deepEqual(panel.refusals, []);
+    assert.deepEqual(panel.warnings, []);
+    await panel.unmount();
+    panel = undefined;
+  }
+});
+
+test('Toolchain hides MCP setup for older workers and explains a missing Node installation', async () => {
+  const host = mockHost({ requests: { 'typwriter.status': sampleStatus } });
+  panel = await mount(panelModule, { host });
+  await panel.select({ type: 'Tabs' }, 'toolchain');
+  assert.equal(panel.find({ type: 'Collapsible' }), null);
+  await panel.post('typwriter.state', { ...sampleStatus, mcpConfig: null });
+  await panel.toggle({ type: 'Collapsible' });
+  assert.ok(panel.find({ type: 'Text', text: /Node\.js.*PATH/ }));
+  assert.equal(panel.find({ type: 'Textarea' }), null);
+  assert.deepEqual(panel.errors, []);
+});
+
 test('Toolchain handles unknown or omitted sources and only suggests a fallback when Tinymist is available', async () => {
   const { tinymist, typst } = sampleStatus.toolchain;
   const host = mockHost({
